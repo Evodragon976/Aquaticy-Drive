@@ -24,7 +24,7 @@ def test_the_page_needs_no_inline_code(frisch: Geraet) -> None:
     seite = frisch.ruf("GET", "/").decode()
     assert __version__ in seite and "__VERSION__" not in seite
     assert not re.search(r"<script(?![^>]*src=)|\sstyle=|\son\w+=|<style", seite)
-    for datei in ("index.html", "app.js", "app.css", "sw.js", "manifest.webmanifest"):
+    for datei in ("index.html", "app.js", "farbe.js", "app.css", "sw.js", "manifest.webmanifest"):
         text = (WEB / datei).read_text(encoding="utf-8").replace("http://www.w3.org/2000/svg", "")
         assert not re.search(r"https?://", text), datei
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(",

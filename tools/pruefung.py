@@ -22,7 +22,7 @@ def _schritte() -> dict[str, list[str]]:
     }
     node = shutil.which("node")
     if node:
-        for datei in ("app.js", "sw.js"):
+        for datei in ("app.js", "farbe.js", "sw.js"):
             schritte[datei] = [node, "--check", f"drive/web/{datei}"]
     return schritte
 

@@ -243,6 +243,31 @@ def test_settings_and_logout_everywhere(geraete: tuple[Seite, Seite]) -> None:
     assert not handy.s.locator("#feld-code").is_visible()
 
 
+def test_black_background_can_be_chosen(browser: Any, adresse: str) -> None:
+    g = Seite(browser, adresse, 390, 844)
+    g.anmelden(einrichten=True)
+    grund = "getComputedStyle(document.body).backgroundColor"
+    assert g.s.evaluate(grund) == "rgb(243, 247, 250)"
+    g.s.locator("#zu-einstellungen").click()
+    fenster = g.s.locator("#einstellungen")
+    fenster.get_by_role("button", name="Schwarz").click()
+    assert g.s.evaluate(grund) == "rgb(0, 0, 0)"
+    g.s.reload()
+    g.s.locator("#app").wait_for()
+    assert g.s.evaluate(grund) == "rgb(0, 0, 0)"  # die Wahl bleibt
+    assert g.s.locator("meta[name=theme-color]").get_attribute("content") == "#000000"
+    g.s.locator("#zu-einstellungen").click()
+    fenster.get_by_role("button", name="Automatisch").click()
+    assert g.s.evaluate(grund) == "rgb(243, 247, 250)"
+    g.s.emulate_media(color_scheme="dark")  # das Geraet wird dunkel, die Seite folgt sofort
+    g.s.locator("html[data-farbe=schwarz]").wait_for(state="attached")
+    assert g.s.evaluate(grund) == "rgb(0, 0, 0)"
+    fenster.get_by_role("button", name="Hell").click()
+    assert g.s.evaluate(grund) == "rgb(243, 247, 250)"
+    assert g.fehler == []
+    g.kontext.close()
+
+
 def test_wrong_password_and_no_outside_requests(browser: Any, adresse: str) -> None:
     g = Seite(browser, adresse, 390, 844)
     fremd: list[str] = []

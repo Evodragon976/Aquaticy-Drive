@@ -14,6 +14,8 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 - **Platz schaffen:** Ab 80 % löscht Drive die ältesten Dateien. Außerdem hat jede Datei eine Frist
   (am Anfang 90 Tage, änderbar in den Einstellungen).
 - **Favoriten bleiben:** Dateien mit Stern löscht Drive nie von selbst.
+- **Hell oder Schwarz:** Wähle das Aussehen in den Einstellungen. Automatisch richtet es sich nach
+  deinem Gerät.
 
 ## Gut zu wissen
 

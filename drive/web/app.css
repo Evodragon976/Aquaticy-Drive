@@ -1,6 +1,6 @@
 /* Aquaticy Drive. Farben aus dem Logo: Tiefblau bis Hellblau. Der Speicher ist ein Pegel. */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --grund: #f3f7fa; --flaeche: #ffffff; --mulde: #e9f0f5; --linie: #d8e2ea;
   --tinte: #10222f; --leise: #526877; --blau: #0a5fc7; --auf-blau: #ffffff;
   --tief: #083a78; --hell: #41b8f5; --hauch: #e1f0fc; --blau-text: #0a57b5;
@@ -10,15 +10,14 @@
   --rund: 16px; --klein: 10px;
   --schrift: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --grund: #0d161e; --flaeche: #15212b; --mulde: #1d2c38; --linie: #2a3c4a;
-    --tinte: #e9f1f6; --leise: #9db1bf; --blau: #4aa8f5; --auf-blau: #06192a;
-    --tief: #0a62c9; --hell: #57c3f9; --hauch: #17344c; --blau-text: #86c8fb;
-    --gut: #7fd3a6; --gut-hauch: #15352a; --gelb: #f1c06a; --gelb-hauch: #382a12;
-    --rot: #f5988f; --rot-hauch: #3d1c1a; --stern: #ffc342;
-    --schatten: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 32px rgba(0, 0, 0, .45);
-  }
+:root[data-farbe="schwarz"] {
+  color-scheme: dark;
+  --grund: #000000; --flaeche: #0c1115; --mulde: #192129; --linie: #26313b;
+  --tinte: #eef4f8; --leise: #9aacb9; --blau: #4aa8f5; --auf-blau: #04121f;
+  --tief: #0a5cbd; --hell: #57c3f9; --hauch: #0f2a40; --blau-text: #86c8fb;
+  --gut: #7fd3a6; --gut-hauch: #0c261b; --gelb: #f1c06a; --gelb-hauch: #2d200b;
+  --rot: #f5988f; --rot-hauch: #331513; --stern: #ffc342;
+  --schatten: 0 0 0 1px #26313b, 0 12px 32px rgba(0, 0, 0, .7);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -234,8 +233,10 @@ dialog::backdrop { background: rgba(8, 20, 30, .5); }
 .fakten dd { margin: 0; font-variant-numeric: tabular-nums; }
 .helfer { display: grid; gap: 14px; padding-top: 20px; border-top: 1px solid var(--linie); }
 .schalter { display: grid; grid-template-columns: 1fr 1fr; padding: 4px; border-radius: 14px; background: var(--mulde); }
+.schalter.drei { grid-template-columns: repeat(3, 1fr); }
 .schalter button { min-height: 40px; border-radius: 10px; text-align: center; font-weight: 600; color: var(--leise); }
 .schalter button[aria-pressed="true"] { background: var(--flaeche); color: var(--tinte); box-shadow: 0 1px 3px rgba(16, 34, 47, .16); }
+:root[data-farbe="schwarz"] .schalter button[aria-pressed="true"] { background: #33424f; }
 .fragen { display: flex; gap: 8px; }
 .fragen input { margin: 0; flex: 1; min-width: 0; }
 .fragen .knopf { width: 46px; padding: 0; min-height: 46px; }

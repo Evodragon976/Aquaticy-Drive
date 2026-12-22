@@ -8,4 +8,4 @@ Die erste Fassung.
 - Ai-guard prüft jede Datei auf Schadprogramme.
 - Aquaticy Standard und Max fassen Dateien zusammen und beantworten Fragen dazu.
 - Der Speicher räumt sich selbst auf: nach einer Frist und ab 80 %. Favoriten bleiben.
-- Als App für Handy und Tablet, mit hellem und dunklem Aussehen.
+- Als App für Handy und Tablet, hell oder mit schwarzem Hintergrund.

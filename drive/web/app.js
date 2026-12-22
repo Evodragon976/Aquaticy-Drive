@@ -727,6 +727,20 @@ function dateiOeffnen(id) {
   $("blatt").scrollTop = 0;
 }
 
+/** Eine Reihe von Knoepfen, von denen genau einer gilt. */
+function umschalter(name, stufen, jetzt, tun) {
+  const reihe = el("div", { class: "schalter" + (stufen.length > 2 ? " drei" : ""), role: "group",
+    "aria-label": name });
+  for (const [k, text] of stufen) {
+    reihe.append(el("button", { type: "button", text, "aria-pressed": String(jetzt === k),
+      onclick: (e) => {
+        for (const b of reihe.children) b.setAttribute("aria-pressed", String(b === e.target));
+        tun(k);
+      } }));
+  }
+  return reihe;
+}
+
 /** Aquaticy Standard und Max: zusammenfassen, fragen, Text oeffnen. */
 function helfer(d) {
   const ausgabe = el("div", { class: "antwort", "aria-live": "polite" });
@@ -750,17 +764,12 @@ function helfer(d) {
       if (meiner === lauf) ausgabe.replaceChildren(el("p", { class: "fehler", text: fehler.message }));
     }
   };
-  const schalter = el("div", { class: "schalter", role: "group", "aria-label": "Modell" });
-  for (const [k, name] of [["standard", "Standard"], ["max", "Max"]]) {
-    schalter.append(el("button", { type: "button", text: name, "aria-pressed": String(modell === k),
-      onclick: () => {
-        modell = k;
-        lauf++;
-        merken("modell", k);
-        for (const b of schalter.children) b.setAttribute("aria-pressed", String(b.textContent === name));
-        zeigenAus();
-      } }));
-  }
+  const schalter = umschalter("Modell", [["standard", "Standard"], ["max", "Max"]], modell, (k) => {
+    modell = k;
+    lauf++;
+    merken("modell", k);
+    zeigenAus();
+  });
   zeigenAus();
   return el("section", { class: "helfer" },
     el("h2", { text: "Worum geht es?" }), schalter,
@@ -1112,6 +1121,13 @@ function einstellungen() {
         el("label", {}, "Wann?", frist),
         el("p", { class: "leise", id: "frist-ok", role: "status",
           text: "Gilt für alle Dateien ohne Stern." })),
+      el("div", { class: "block" }, el("h2", { text: "Aussehen" }),
+        umschalter("Aussehen", [["auto", "Automatisch"], ["hell", "Hell"], ["schwarz", "Schwarz"]],
+          merken("farbe") || "auto", (k) => {
+            merken("farbe", k);
+            window.dispatchEvent(new CustomEvent("drive-farbe", { detail: k }));
+          }),
+        el("p", { class: "leise", text: "Automatisch richtet sich nach deinem Gerät." })),
       daten.protokoll.length ? el("div", { class: "block" }, el("h2", { text: "Zuletzt automatisch gelöscht" }),
         el("ul", { class: "protokoll" }, ...daten.protokoll.slice(0, 8).map((p) => el("li", {}, p.name,
           el("small", { text: tag(p.wann) + (p.grund === "voll" ? ", weil der Speicher voll war"
