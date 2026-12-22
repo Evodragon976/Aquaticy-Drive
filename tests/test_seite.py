@@ -1,0 +1,66 @@
+"""Die festen Dateien der App: alles da, streng abgesichert, ohne fremde Adressen."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from drive import __version__
+from drive.app import SEITEN, WEB
+from tests.conftest import Geraet
+
+
+def test_every_page_file_is_served(frisch: Geraet) -> None:
+    for pfad in SEITEN:
+        antwort = frisch.ruf("GET", pfad)
+        assert frisch.status == 200 and antwort, pfad
+        assert "script-src 'self'" in frisch.kopf["content-security-policy"]
+        assert frisch.kopf["x-content-type-options"] == "nosniff"
+        frisch.ruf("GET", pfad, if_none_match=frisch.kopf["etag"])
+        assert frisch.status == 304
+
+
+def test_the_page_needs_no_inline_code(frisch: Geraet) -> None:
+    seite = frisch.ruf("GET", "/").decode()
+    assert __version__ in seite and "__VERSION__" not in seite
+    assert not re.search(r"<script(?![^>]*src=)|\sstyle=|\son\w+=|<style", seite)
+    for datei in ("index.html", "app.js", "app.css", "sw.js", "manifest.webmanifest"):
+        text = (WEB / datei).read_text(encoding="utf-8").replace("http://www.w3.org/2000/svg", "")
+        assert not re.search(r"https?://", text), datei
+    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(",
+                         (WEB / "app.js").read_text(encoding="utf-8"))
+
+
+def test_links_icons_and_ids_exist(frisch: Geraet) -> None:
+    seite = (WEB / "index.html").read_text(encoding="utf-8")
+    code = (WEB / "app.js").read_text(encoding="utf-8")
+    for ziel in re.findall(r'(?:href|src)="(/[^"]*)"', seite):
+        assert ziel in SEITEN, ziel
+    symbole = set(re.findall(r'<symbol id="i-(\w+)"', seite))
+    genutzt = set(re.findall(r'href="#i-(\w+)"', seite))
+    genutzt |= set(re.findall(r'(?:bild|rund|knopf)\("(\w+)"', code))
+    assert genutzt <= symbole, genutzt - symbole
+    kennungen = set(re.findall(r'\bid="([\w-]+)"', seite)) | {"frist-ok"}
+    gesucht = set(re.findall(r'\$\("([\w-]+)"\)', code))
+    assert gesucht <= kennungen, gesucht - kennungen
+
+
+def test_the_app_can_be_installed(frisch: Geraet) -> None:
+    plan = json.loads(frisch.ruf("GET", "/manifest.webmanifest"))
+    assert plan["display"] == "standalone" and plan["short_name"] == "Drive"
+    assert all(s["src"] in SEITEN for s in plan["icons"])
+
+
+def test_the_offline_copy_never_holds_files() -> None:
+    code = (WEB / "sw.js").read_text(encoding="utf-8")
+    huelle = re.search(r"HUELLE = (\[.*?\])", code, re.S)
+    assert huelle and all(p in SEITEN for p in json.loads(huelle[1]))
+    assert "/api" not in huelle[1]
+
+
+def test_unknown_paths_and_methods(frisch: Geraet) -> None:
+    for pfad in ("/../drive/app.py", "/web/app.js", "/.env", "/drive/app.py"):
+        frisch.ruf("GET", pfad)
+        assert frisch.status == 404, pfad
+    frisch.ruf("POST", "/")
+    assert frisch.status == 405

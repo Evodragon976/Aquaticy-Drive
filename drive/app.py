@@ -1,0 +1,401 @@
+"""Der Einstieg: Seite und API als WSGI-Anwendung (Vercel und am eigenen Rechner).
+
+Jede Anfrage unter ``/api/`` braucht die Anmeldung, ausser Status, Einrichten, Anmelden und dem
+taeglichen Aufraeumen (eigenes Geheimnis). Alles, was etwas aendert, braucht ausserdem den Kopf
+``X-Drive`` und die eigene Herkunft -- eine fremde Seite kann so nichts ausloesen.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+from collections.abc import Callable, Iterable
+from functools import lru_cache
+from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, quote, urlsplit
+
+from drive import __version__, ablage, assistent, konto, krypto, speicher
+from drive.ablage import Fehler
+
+Umgebung = dict[str, Any]
+Start = Callable[..., Any]
+
+WEB = Path(__file__).with_name("web")
+SEITEN = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/logo.png": ("logo.png", "image/png"),
+    "/favicon.ico": ("favicon-32.png", "image/png"),
+    "/favicon-32.png": ("favicon-32.png", "image/png"),
+    "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+    "/icon-192.png": ("icon-192.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+}
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
+       "media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; "
+       "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+SCHUTZ = [
+    ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"), ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    ("Strict-Transport-Security", "max-age=31536000"),
+]
+MAX_JSON = 512 * 1024
+_ID = re.compile(r"[0-9a-f]{24}")
+
+
+class Anfrage:
+    def __init__(self, env: Umgebung) -> None:
+        self.env = env
+        self.methode = str(env.get("REQUEST_METHOD", "GET")).upper()
+        self.pfad = str(env.get("PATH_INFO") or "/")
+        self.fragen = {k: v[0] for k, v in parse_qs(str(env.get("QUERY_STRING", ""))).items()}
+        self._stand: ablage.Stand | None = None
+
+    def kopf(self, name: str) -> str:
+        return str(self.env.get("HTTP_" + name.upper().replace("-", "_"), "") or "")
+
+    @property
+    def wer(self) -> str:
+        """Die Adresse des Besuchers. ``x-real-ip`` setzt Vercel selbst."""
+        if os.environ.get("VERCEL"):
+            return self.kopf("x-real-ip") or "unbekannt"
+        return str(self.env.get("REMOTE_ADDR") or "unbekannt")
+
+    @property
+    def keks(self) -> str:
+        try:
+            wert = SimpleCookie(self.kopf("cookie")).get(konto.KEKS)
+        except CookieError:
+            return ""
+        return wert.value if wert else ""
+
+    @property
+    def stand(self) -> ablage.Stand:
+        if self._stand is None:
+            self._stand = ablage.laden()[0]
+        return self._stand
+
+    def koerper(self, grenze: int) -> bytes:
+        try:
+            laenge = int(self.env.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            laenge = -1
+        if laenge < 0 or laenge > grenze:
+            raise Fehler("Die Anfrage ist zu groß.", 413)
+        daten: bytes = self.env["wsgi.input"].read(laenge) if laenge else b""
+        return daten
+
+    def json(self) -> dict[str, Any]:
+        try:
+            wert = json.loads(self.koerper(MAX_JSON) or b"{}")
+        except (ValueError, RecursionError) as exc:
+            raise Fehler("Die Anfrage ist unlesbar.") from exc
+        if not isinstance(wert, dict):
+            raise Fehler("Die Anfrage ist unlesbar.")
+        return wert
+
+
+class Antwort:
+    def __init__(self, status: int, kopf: list[tuple[str, str]],
+                 inhalt: Iterable[bytes] = ()) -> None:
+        self.status, self.kopf, self.inhalt = status, kopf, inhalt
+
+
+def _json(daten: Any, status: int = 200, *mehr: tuple[str, str]) -> Antwort:
+    roh = json.dumps(daten, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return Antwort(status, [("Content-Type", "application/json; charset=utf-8"),
+                            ("Cache-Control", "no-store"), ("Content-Length", str(len(roh))),
+                            *mehr], [roh])
+
+
+def _keks(marke: str) -> tuple[str, str]:
+    alter = konto.SITZUNG if marke else 0
+    return ("Set-Cookie", f"{konto.KEKS}={marke}; Path=/; Max-Age={alter}; Secure; HttpOnly; "
+                          "SameSite=Strict")
+
+
+# -- Seite ----------------------------------------------------------------------------------------
+
+@lru_cache(maxsize=32)
+def _seite(datei: str) -> tuple[bytes, str]:
+    roh = (WEB / datei).read_bytes()
+    if datei in ("index.html", "sw.js"):
+        roh = roh.replace(b"__VERSION__", __version__.encode("ascii"))
+    return roh, '"' + hashlib.sha256(roh).hexdigest()[:20] + '"'
+
+
+def _statisch(anfrage: Anfrage) -> Antwort:
+    if anfrage.methode not in ("GET", "HEAD"):
+        raise Fehler("Das geht hier nicht.", 405)
+    datei, typ = SEITEN[anfrage.pfad]
+    roh, marke = _seite(datei)
+    kopf = [("Content-Type", typ), ("ETag", marke),
+            ("Cache-Control", "public, max-age=0, must-revalidate"),
+            ("Content-Security-Policy", CSP)]
+    if anfrage.kopf("if-none-match").removeprefix("W/") == marke:
+        return Antwort(304, kopf)
+    return Antwort(200, [*kopf, ("Content-Length", str(len(roh)))], [roh])
+
+
+# -- API ------------------------------------------------------------------------------------------
+
+def _status(anfrage: Anfrage) -> Antwort:
+    da = bool(anfrage.stand["konto"])
+    return _json({"version": __version__, "konto": da,
+                  "angemeldet": konto.angemeldet(anfrage.stand, anfrage.keks)})
+
+
+def _einrichten(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    marke = konto.einrichten(d.get("code"), d.get("name"), d.get("passwort"), anfrage.wer)
+    return _json({"ok": True}, 200, _keks(marke))
+
+
+def _anmelden(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    marke = konto.anmelden(anfrage.stand, d.get("name"), d.get("passwort"), anfrage.wer)
+    return _json({"ok": True}, 200, _keks(marke))
+
+
+def _aufraeumen(anfrage: Anfrage) -> Antwort:
+    soll = os.environ.get("CRON_SECRET", "").strip()
+    if len(soll) < 16 or not krypto.gleich(anfrage.kopf("authorization"), f"Bearer {soll}"):
+        raise Fehler("Das geht hier nicht.", 401)
+    return _json(ablage.aufraeumen_taeglich())
+
+
+def _abmelden(anfrage: Anfrage) -> Antwort:
+    if anfrage.json().get("ueberall"):
+        konto.ueberall_abmelden()
+    return _json({"ok": True}, 200, _keks(""))
+
+
+def _passwort(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    marke = konto.passwort_aendern(anfrage.stand, d.get("alt"), d.get("neu"), anfrage.wer)
+    return _json({"ok": True}, 200, _keks(marke))
+
+
+def _liste(anfrage: Anfrage) -> Antwort:
+    return _json(ablage.ansicht(anfrage.stand))
+
+
+def _start(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    return _json(ablage.hochladen_start(d.get("name"), d.get("groesse"), d.get("ordner")))
+
+
+def _teil(anfrage: Anfrage) -> Antwort:
+    nummer = anfrage.fragen.get("n", "")
+    if not re.fullmatch(r"\d{1,3}", nummer):
+        raise Fehler("Dieser Teil passt nicht zur Datei.")
+    ablage.hochladen_teil(anfrage.kopf("x-marke"), int(nummer), anfrage.koerper(ablage.TEIL))
+    return _json({"ok": True})
+
+
+def _fertig(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    return _json(ablage.hochladen_fertig(str(d.get("marke") or ""), d.get("bild")))
+
+
+def _abbruch(anfrage: Anfrage) -> Antwort:
+    ablage.hochladen_abbruch(str(anfrage.json().get("marke") or ""))
+    return _json({"ok": True})
+
+
+def _dateien(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    tat, ids = d.get("tat"), d.get("ids")
+    if tat == "loeschen":
+        return _json({"anzahl": ablage.loeschen(ids)})
+    if tat == "verschieben":
+        ablage.verschieben(ids, d.get("ordner"))
+    elif tat == "favorit":
+        ablage.favorit(ids, d.get("an") is True)
+    elif tat == "umbenennen":
+        return _json({"name": ablage.umbenennen(d.get("id"), d.get("name"))})
+    else:
+        raise Fehler("Das kenne ich nicht.")
+    return _json({"ok": True})
+
+
+def _ordner(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    tat = d.get("tat")
+    if tat == "neu":
+        return _json({"id": ablage.ordner_anlegen(d.get("name"), d.get("in"))})
+    if tat == "umbenennen":
+        ablage.ordner_umbenennen(d.get("id"), d.get("name"))
+        return _json({"ok": True})
+    if tat == "loeschen":
+        return _json({"anzahl": ablage.ordner_loeschen(d.get("id"))})
+    raise Fehler("Das kenne ich nicht.")
+
+
+def _frist(anfrage: Anfrage) -> Antwort:
+    ablage.frist_setzen(anfrage.json().get("tage"))
+    return _json({"ok": True})
+
+
+def _lesen(anfrage: Anfrage) -> Antwort:
+    from drive import lesen
+
+    d = anfrage.json()
+    kennung = str(d.get("id") or "")
+    if not _ID.fullmatch(kennung):
+        raise Fehler("Diese Datei gibt es nicht mehr.", 404)
+    datei = ablage.datei_holen(kennung)
+    daten = ablage.ganz(kennung, datei)
+    try:
+        dok = lesen.oeffnen(datei["name"], daten)
+    except lesen.NichtLesbar as exc:
+        return _json({"bloecke": [{"art": "hinweis", "text": str(exc)}]})
+    if d.get("was") == "text":
+        abschnitte = [{"titel": k, "text": t} for k, t in dok.abschnitte if t.strip()]
+        zeichen, gekuerzt = 0, []
+        for a in abschnitte:
+            if zeichen > 300_000:
+                break
+            gekuerzt.append({**a, "text": a["text"][:300_000 - zeichen]})
+            zeichen += len(a["text"])
+        return _json({"abschnitte": gekuerzt, "hinweis": dok.hinweis})
+    modell = "max" if d.get("modell") == "max" else "standard"
+    frage = " ".join(str(d.get("frage") or "").split())[:500]
+    if frage:
+        return _json(assistent.antworten(dok, modell, frage))
+    return _json(assistent.zusammenfassen(datei["name"], dok, modell, len(daten)))
+
+
+def _bereich(text: str, groesse: int) -> tuple[int, int] | None:
+    """``bytes=0-499`` -> (0, 499). None: ganze Datei. Mehrere Bereiche gibt es nicht."""
+    treffer = re.fullmatch(r"bytes=(\d{0,15})-(\d{0,15})", text.strip())
+    if not treffer or treffer.groups() == ("", ""):
+        return None
+    if not treffer[1]:
+        return max(0, groesse - int(treffer[2])), groesse - 1
+    von = int(treffer[1])
+    bis = min(int(treffer[2]) if treffer[2] else groesse - 1, groesse - 1)
+    if von >= groesse or bis < von:
+        raise Fehler("Diesen Bereich gibt es nicht.", 416)
+    return von, bis
+
+
+def _datei(anfrage: Anfrage, kennung: str) -> Antwort:
+    datei = anfrage.stand["dateien"].get(kennung)
+    if not datei:
+        raise Fehler("Diese Datei gibt es nicht mehr.", 404)
+    zeigen = "zeigen" in anfrage.fragen and datei["mime"] != "application/octet-stream"
+    if datei["schutz"]["stufe"] != "sauber" and "trotzdem" not in anfrage.fragen:
+        raise Fehler("Ai-guard rät zur Vorsicht. Bestätige das Herunterladen in der App.", 409)
+    groesse = int(datei["groesse"])
+    bereich = _bereich(anfrage.kopf("range"), groesse)
+    von, bis = bereich or (0, groesse - 1)
+    einfach = re.sub(r"[^A-Za-z0-9._ -]", "_", datei["name"])
+    kopf = [
+        ("Content-Type", datei["mime"] if zeigen else "application/octet-stream"),
+        ("Content-Disposition", f"{'inline' if zeigen else 'attachment'}; "
+                                f"filename=\"{einfach}\"; "
+                                f"filename*=UTF-8''{quote(datei['name'], safe='')}"),
+        ("Content-Length", str(bis - von + 1)), ("Accept-Ranges", "bytes"),
+        ("Cache-Control", "private, no-store"),
+    ]
+    # Der PDF-Betrachter von Chrome startet mit einer so strengen Regel nicht.
+    if datei["mime"] != "application/pdf" or not zeigen:
+        kopf.append(("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src "
+                                                "'self'; style-src 'unsafe-inline'; sandbox"))
+    if bereich:
+        kopf.append(("Content-Range", f"bytes {von}-{bis}/{groesse}"))
+    if anfrage.methode == "HEAD":
+        return Antwort(200, kopf)
+    return Antwort(206 if bereich else 200, kopf, ablage.inhalt(kennung, datei, von, bis))
+
+
+def _vorschau(anfrage: Anfrage, kennung: str) -> Antwort:
+    bild = ablage.vorschau(kennung)
+    if not bild:
+        raise Fehler("Dazu gibt es kein Bild.", 404)
+    typ = "image/webp" if bild[:4] == b"RIFF" else "image/jpeg"
+    return Antwort(200, [("Content-Type", typ), ("Content-Length", str(len(bild))),
+                         ("Cache-Control", "private, max-age=31536000, immutable")], [bild])
+
+
+OFFEN: dict[tuple[str, str], Callable[[Anfrage], Antwort]] = {
+    ("GET", "/api/status"): _status,
+    ("POST", "/api/einrichten"): _einrichten,
+    ("POST", "/api/anmelden"): _anmelden,
+    ("GET", "/api/aufraeumen"): _aufraeumen,
+}
+GESCHUETZT: dict[tuple[str, str], Callable[[Anfrage], Antwort]] = {
+    ("GET", "/api/liste"): _liste,
+    ("POST", "/api/abmelden"): _abmelden,
+    ("POST", "/api/passwort"): _passwort,
+    ("POST", "/api/hochladen/start"): _start,
+    ("PUT", "/api/hochladen/teil"): _teil,
+    ("POST", "/api/hochladen/fertig"): _fertig,
+    ("POST", "/api/hochladen/abbruch"): _abbruch,
+    ("POST", "/api/dateien"): _dateien,
+    ("POST", "/api/ordner"): _ordner,
+    ("POST", "/api/frist"): _frist,
+    ("POST", "/api/lesen"): _lesen,
+}
+
+
+def _herkunft_pruefen(anfrage: Anfrage) -> None:
+    herkunft = anfrage.kopf("origin")
+    if anfrage.kopf("x-drive") != "1" or (
+            herkunft and urlsplit(herkunft).netloc != anfrage.kopf("host")):
+        raise Fehler("Diese Anfrage kommt nicht aus der App.", 403)
+
+
+def _api(anfrage: Anfrage) -> Antwort:
+    if anfrage.methode not in ("GET", "HEAD"):
+        _herkunft_pruefen(anfrage)
+    weg = (anfrage.methode, anfrage.pfad)
+    if weg in OFFEN:
+        return OFFEN[weg](anfrage)
+    if not konto.angemeldet(anfrage.stand, anfrage.keks):
+        raise Fehler("Melde dich zuerst an.", 401)
+    if weg in GESCHUETZT:
+        return GESCHUETZT[weg](anfrage)
+    treffer = re.fullmatch(r"/api/(datei|vorschau)/([0-9a-f]{24})", anfrage.pfad)
+    if treffer and anfrage.methode in ("GET", "HEAD"):
+        return (_datei if treffer[1] == "datei" else _vorschau)(anfrage, treffer[2])
+    raise Fehler("Das gibt es hier nicht.", 404)
+
+
+def _behandeln(anfrage: Anfrage) -> Antwort:
+    try:
+        if anfrage.pfad in SEITEN:
+            return _statisch(anfrage)
+        if anfrage.pfad.startswith("/api/"):
+            return _api(anfrage)
+        raise Fehler("Diese Seite gibt es nicht.", 404)
+    except Fehler as exc:
+        return _json({"fehler": str(exc)}, exc.status)
+    except (speicher.SpeicherFehler, krypto.KryptoFehler) as exc:
+        print(f"[Drive] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return _json({"fehler": "Der Speicher antwortet gerade nicht richtig. Versuch es gleich "
+                                "noch einmal."}, 502)
+    except Exception as exc:  # nie eine Ablaufverfolgung an den Browser
+        print(f"[Drive] {type(exc).__name__} bei {anfrage.methode} {anfrage.pfad[:40]}",
+              file=sys.stderr, flush=True)
+        return _json({"fehler": "Da ist etwas schiefgegangen. Versuch es noch einmal."}, 500)
+
+
+def app(env: Umgebung, start_response: Start) -> Iterable[bytes]:
+    speicher.oidc_merken(str(env.get("HTTP_X_VERCEL_OIDC_TOKEN", "") or ""))
+    antwort = _behandeln(Anfrage(env))
+    start_response(f"{antwort.status} {HTTPStatus(antwort.status).phrase}",
+                   [*SCHUTZ, *antwort.kopf])
+    return antwort.inhalt

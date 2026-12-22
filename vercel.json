@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["fra1"],
+  "fluid": true,
+  "functions": {
+    "drive/app.py": { "maxDuration": 120, "excludeFiles": "tests/**" }
+  },
+  "crons": [
+    { "path": "/api/aufraeumen", "schedule": "17 3 * * *" }
+  ]
+}

@@ -1,0 +1,103 @@
+"""Welche Art Datei ist das? Endung und erste Bytes -- nie die Angabe des Browsers."""
+
+from __future__ import annotations
+
+ARTEN: dict[str, frozenset[str]] = {
+    "bild": frozenset("jpg jpeg png gif webp avif heic heif bmp tif tiff svg ico dng raw".split()),
+    "video": frozenset("mp4 mov m4v webm mkv avi 3gp mpg mpeg".split()),
+    "audio": frozenset("mp3 m4a aac wav ogg oga opus flac amr".split()),
+    "dokument": frozenset(
+        "pdf doc docx docm odt rtf txt md csv tsv xls xlsx xlsm ods ppt pptx pptm odp epub html "
+        "htm json xml eml log ics pages numbers key tex yaml yml ini".split()),
+}
+
+#: Nur diese Typen zeigt der Browser selbst an. Alles andere wird immer heruntergeladen --
+#: HTML und SVG koennten sonst auf unserer Adresse eigenen Code ausfuehren.
+ANZEIGEN: dict[str, str] = {
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
+    "webp": "image/webp", "avif": "image/avif", "bmp": "image/bmp", "pdf": "application/pdf",
+    "mp4": "video/mp4", "m4v": "video/mp4", "mov": "video/mp4", "webm": "video/webm",
+    "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "wav": "audio/wav",
+    "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg", "flac": "audio/flac",
+}
+
+
+def endung(name: str) -> str:
+    stamm, punkt, ende = name.rpartition(".")
+    return ende.lower() if punkt and stamm and len(ende) <= 12 else ""
+
+
+def art_von(name: str) -> str:
+    ende = endung(name)
+    return next((art for art, enden in ARTEN.items() if ende in enden), "andere")
+
+
+def erkannt(kopf: bytes) -> str:
+    """Was die ersten Bytes sagen -- "" heisst: nicht erkannt (zum Beispiel Text)."""
+    if kopf[:2] == b"MZ":
+        # Erst die zweite Kennung zaehlt -- ein Text, der mit "MZ" beginnt, ist kein Programm.
+        stelle = int.from_bytes(kopf[60:64], "little")
+        return "windows" if kopf[stelle:stelle + 4] == b"PE\x00\x00" else ""
+    if kopf[:4] == b"\x7fELF":
+        return "linux"
+    if kopf[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                    b"\xfe\xed\xfa\xce"):
+        return "mac"
+    if kopf[:8] == b"\x4c\x00\x00\x00\x01\x14\x02\x00":
+        return "lnk"
+    if kopf[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return "ole"
+    if b"%PDF-" in kopf[:1024]:
+        return "pdf"
+    if kopf[:4] in (b"PK\x03\x04", b"PK\x05\x06"):
+        return "zip"
+    if kopf[:5] == b"{\\rtf":
+        return "rtf"
+    if kopf[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if kopf[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if kopf[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if kopf[:4] == b"RIFF":
+        return {b"WEBP": "webp", b"WAVE": "wav", b"AVI ": "avi"}.get(kopf[8:12], "")
+    if kopf[4:8] == b"ftyp":
+        marke = kopf[8:12]
+        return ("avif" if marke in (b"avif", b"avis") else
+                "heic" if marke in (b"heic", b"heix", b"mif1", b"hevc") else "mp4")
+    if kopf[:4] == b"\x1aE\xdf\xa3":
+        return "webm"
+    if kopf[:4] == b"OggS":
+        return "ogg"
+    if kopf[:4] == b"fLaC":
+        return "flac"
+    if kopf[:3] == b"ID3" or (len(kopf) > 1 and kopf[0] == 0xFF and kopf[1] & 0xE6 == 0xE2):
+        return "mp3"
+    if kopf[:2] == b"BM":
+        return "bmp"
+    if kopf[:4] == b"Rar!":
+        return "rar"
+    if kopf[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "7z"
+    if kopf[:2] == b"\x1f\x8b":
+        return "gz"
+    if kopf[:16] == b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d\xae\xb1\x53\x78\xd0\x29\x96\xd3":
+        return "onenote"
+    return ""
+
+
+#: Endungen, die zu einem erkannten Inhalt passen (nur wo die Oberflaeche anzeigt).
+_PASST = {
+    "jpg": {"jpg"}, "jpeg": {"jpg"}, "png": {"png"}, "gif": {"gif"}, "webp": {"webp"},
+    "avif": {"avif"}, "bmp": {"bmp"}, "pdf": {"pdf"}, "mp4": {"mp4"}, "m4v": {"mp4"},
+    "mov": {"mp4"}, "webm": {"webm"}, "mp3": {"mp3"}, "m4a": {"mp4"}, "aac": {"mp3", ""},
+    "wav": {"wav"}, "ogg": {"ogg"}, "oga": {"ogg"}, "opus": {"ogg"}, "flac": {"flac"},
+}
+
+
+def mime_von(name: str, kopf: bytes) -> str:
+    """Der Typ zum Anzeigen -- nur wenn Endung *und* Inhalt passen, sonst nur Herunterladen."""
+    ende = endung(name)
+    if ende in ANZEIGEN and erkannt(kopf) in _PASST[ende]:
+        return ANZEIGEN[ende]
+    return "application/octet-stream"

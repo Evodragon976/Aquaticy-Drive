@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aquaticy-drive"
+version = "1.0.0"
+description = "Dateien hochladen, prüfen lassen, zusammenfassen und auf jedem Gerät abholen"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "cryptography>=50,<52",
+    "defusedxml>=0.7.1,<0.8",
+    "httpx>=0.28.1,<1",
+    "pypdf>=7.2,<8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "bandit==1.9.4", "mypy==1.20.2", "pytest>=8.4,<10", "pytest-xdist>=3.6", "ruff>=0.14,<1",
+    # Nur um in den Tests echte Dokumente zu erzeugen:
+    "openpyxl>=3.1", "python-docx>=1.1", "python-pptx>=1.0", "reportlab>=4.2",
+]
+
+[tool.setuptools]
+packages = ["drive"]
+
+[tool.setuptools.package-data]
+drive = ["web/*"]
+
+[tool.vercel]
+entrypoint = "drive.app:app"
+
+[tool.uv]
+# Vercel liest keine constraints.txt: Hier stehen die Fassungen, mit denen die Tests laufen.
+constraint-dependencies = [
+    "cryptography==51.0.1",
+    "cffi==2.1.1",
+    "pycparser==3.12",
+    "defusedxml==0.7.1",
+    "httpx==0.29.0",
+    "httpcore==1.0.9",
+    "h11==0.16.0",
+    "anyio==4.16.0",
+    "idna==3.22",
+    "certifi==2026.11.20",
+    "pypdf==7.4.2",
+    "typing_extensions==4.16.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "RUF", "C4", "SIM", "PIE"]
+ignore = ["RUF001", "RUF002", "RUF003", "S110", "SIM905", "SIM300"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "RUF012"]
+
+[tool.mypy]
+files = ["drive", "tools"]
+strict = true
+
+[[tool.mypy.overrides]]
+module = ["defusedxml", "defusedxml.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
