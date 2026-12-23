@@ -119,6 +119,9 @@ class Blob:
             return None
         if antwort.status_code != 200:
             raise SpeicherFehler(f"Der Speicher antwortet mit HTTP {antwort.status_code}.")
+        if not frisch:
+            print(f"[Messen] {pfad.split('/')[1]} {antwort.headers.get('x-vercel-cache')} "
+                  f"age={antwort.headers.get('age')} {len(antwort.content)}", flush=True)
         return Gelesen(antwort.content, antwort.headers.get("etag", "").removeprefix("W/"),
                        antwort.headers.get("x-vercel-cache") == "HIT")
 
