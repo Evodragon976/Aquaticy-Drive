@@ -331,7 +331,27 @@ def _vorschau(anfrage: Anfrage, kennung: str) -> Antwort:
                          ("Cache-Control", "private, max-age=31536000, immutable")], [bild])
 
 
+def _probe(anfrage: Anfrage) -> Antwort:  # NUR VERSUCH
+    import time
+    import httpx
+    aus: dict[str, Any] = {"url_da": bool(os.environ.get("CLAMAV_URL")),
+                           "host": urlsplit(os.environ.get("CLAMAV_URL", "")).netloc[:60]}
+    basis = os.environ.get("CLAMAV_URL", "").rstrip("/")
+    t0 = time.time()
+    try:
+        r = httpx.get(basis + "/bereit", timeout=120)
+        aus["bereit"] = [r.status_code, r.text[:200], round(time.time() - t0, 1)]
+        for mb in [float(x) for x in anfrage.fragen.get("mb", "1").split(",")]:
+            t0 = time.time()
+            r = httpx.post(basis + "/pruefen", content=os.urandom(int(mb * 1e6)), timeout=120)
+            aus[str(mb)] = [r.status_code, r.text[:200], round(time.time() - t0, 1)]
+    except Exception as exc:
+        aus["fehler"] = f"{type(exc).__name__}: {exc}"[:300]
+    return _json(aus)
+
+
 OFFEN: dict[tuple[str, str], Callable[[Anfrage], Antwort]] = {
+    ("GET", "/api/probe"): _probe,
     ("GET", "/api/status"): _status,
     ("POST", "/api/einrichten"): _einrichten,
     ("POST", "/api/anmelden"): _anmelden,

@@ -2,9 +2,26 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "regions": ["fra1"],
   "fluid": true,
-  "functions": {
-    "drive/app.py": { "maxDuration": 120, "excludeFiles": "tests/**" }
+  "services": {
+    "drive": {
+      "root": "./",
+      "entrypoint": "drive.app:app",
+      "functions": {
+        "drive/app.py": { "maxDuration": 300, "excludeFiles": "{tests,clamav}/**" }
+      },
+      "bindings": [
+        { "type": "service", "service": "clamav", "format": "url", "env": "CLAMAV_URL" }
+      ]
+    },
+    "clamav": {
+      "root": "clamav/",
+      "runtime": "container",
+      "entrypoint": "Dockerfile"
+    }
   },
+  "rewrites": [
+    { "source": "/(.*)", "destination": { "service": "drive" } }
+  ],
   "crons": [
     { "path": "/api/aufraeumen", "schedule": "17 3 * * *" }
   ]
