@@ -15,6 +15,8 @@ Die erste Fassung.
 
 Noch am ersten Tag behoben:
 
+- Nach etwa vier Dateien ließ sich auf Vercel nichts mehr ändern oder hochladen. Vercel nennt die
+  Fassung großer Verzeichnisse beim Lesen anders als beim Schreiben.
 - Nach der Prüfung ließen sich Teile einer Datei noch einmal hochladen und so austauschen. Jetzt
   passt jeder Teil zu einer Prüfsumme, sonst kommt er nicht heraus.
 - Excel-Daten standen als Zahl im Text (46096 statt 15.03.2026), und Max addierte sie.

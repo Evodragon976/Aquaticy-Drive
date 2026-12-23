@@ -112,12 +112,14 @@ class Blob:
         antwort = self._senden(
             "GET", f"https://{kennung}.private.blob.vercel-storage.com/{pfad}",
             params={"cache": "0"} if frisch else None,
-            headers={"authorization": f"Bearer {token}"})
+            # Ungepackt: Ab 1 KB packt Vercel die Antwort sonst und nennt die Fassung dann
+            # W/"abc" statt "abc". Damit nimmt der Speicher danach keine Aenderung mehr an.
+            headers={"authorization": f"Bearer {token}", "accept-encoding": "identity"})
         if antwort.status_code == 404:
             return None
         if antwort.status_code != 200:
             raise SpeicherFehler(f"Der Speicher antwortet mit HTTP {antwort.status_code}.")
-        return Gelesen(antwort.content, antwort.headers.get("etag", ""),
+        return Gelesen(antwort.content, antwort.headers.get("etag", "").removeprefix("W/"),
                        antwort.headers.get("x-vercel-cache") == "HIT")
 
     def schreiben(self, pfad: str, daten: bytes, *, nur_wenn: str | None = None,

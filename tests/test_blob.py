@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
+import time
 
 import httpx
 import pytest
 
-from drive import speicher
+from drive import ablage, speicher
 from drive.speicher import Blob, SpeicherFehler, Veraltet
+from tests.conftest import PASSWORT, Geraet
 
 
 class Vercel:
@@ -16,11 +20,24 @@ class Vercel:
 
     def __init__(self) -> None:
         self.dateien: dict[str, bytes] = {}
-        self.fassung = 0
         self.stoerungen: list[int] = []
         self.anfragen: list[httpx.Request] = []
         #: Der Zwischenspeicher: Er merkt sich jede Antwort, bis der Test ihn leert.
         self.cdn: dict[str, tuple[bytes, str]] = {}
+
+    def _etag(self, pfad: str) -> str:
+        inhalt = self.dateien.get(pfad)
+        return "" if inhalt is None else f'"{hashlib.md5(inhalt).hexdigest()}"'
+
+    @staticmethod
+    def _antworten(r: httpx.Request, inhalt: bytes, etag: str, cdn: str) -> httpx.Response:
+        """Am 23.12.2026 am echten Speicher gemessen: Ab 1.024 Bytes packt Vercel die Antwort,
+        und die Fassung bekommt ein ``W/`` davor. Beim Schreiben gilt sie so nicht."""
+        kopf = {"etag": etag, "x-vercel-cache": cdn}
+        if len(inhalt) >= 1024 and "gzip" in r.headers.get("accept-encoding", ""):
+            inhalt = gzip.compress(inhalt)
+            kopf |= {"etag": "W/" + etag, "content-encoding": "gzip"}
+        return httpx.Response(200, content=inhalt, headers=kopf)
 
     def __call__(self, r: httpx.Request) -> httpx.Response:
         self.anfragen.append(r)
@@ -31,16 +48,13 @@ class Vercel:
             assert r.method == "GET" and r.url.params.get("cache", "0") == "0"
             pfad = r.url.path[1:]
             if "cache" not in r.url.params and pfad in self.cdn:
-                inhalt, etag = self.cdn[pfad]
-                return httpx.Response(200, content=inhalt, headers={
-                    "etag": etag, "x-vercel-cache": "HIT"})
+                return self._antworten(r, *self.cdn[pfad], "HIT")
             if pfad not in self.dateien:
                 return httpx.Response(404)
-            etag = f'"{self.fassung}"'
+            gefunden = self.dateien[pfad], self._etag(pfad)
             if "cache" not in r.url.params:
-                self.cdn[pfad] = (self.dateien[pfad], etag)
-            return httpx.Response(200, content=self.dateien[pfad], headers={
-                "etag": etag, "x-vercel-cache": "MISS"})
+                self.cdn[pfad] = gefunden
+            return self._antworten(r, *gefunden, "MISS")
         assert r.url.host == "vercel.com" and r.url.path.startswith("/api/blob")
         assert r.headers["x-api-version"] == "13"
         assert r.headers["x-vercel-blob-store-id"] == "AbC123"
@@ -49,11 +63,10 @@ class Vercel:
             pfad = r.url.params["pathname"]
             if r.headers["x-allow-overwrite"] == "0" and pfad in self.dateien:
                 return httpx.Response(400, json={"error": {"message": "This blob already exists"}})
-            if r.headers.get("x-if-match", f'"{self.fassung}"') != f'"{self.fassung}"':
+            if "x-if-match" in r.headers and r.headers["x-if-match"] != self._etag(pfad):
                 return httpx.Response(412, json={"error": {"code": "precondition_failed"}})
             self.dateien[pfad] = r.content
-            self.fassung += 1
-            return httpx.Response(200, json={"pathname": pfad})
+            return httpx.Response(200, json={"pathname": pfad, "etag": self._etag(pfad)})
         if r.method == "POST":
             for pfad in json.loads(r.content)["urls"]:
                 self.dateien.pop(pfad, None)
@@ -102,6 +115,47 @@ def test_two_devices_cannot_overwrite_each_other(vercel: Vercel) -> None:
     with pytest.raises(Veraltet):
         blob.schreiben("drive/index", b"drei", nur_wenn=gelesen[1])
     assert vercel.dateien["drive/index"] == b"zwei"
+
+
+def test_a_big_index_can_still_be_changed(vercel: Vercel) -> None:
+    blob = _blob(vercel)
+    for frisch in (True, False):
+        blob.schreiben("drive/k/a", b"x" * 5000)
+        gelesen = blob.lesen("drive/k/a", frisch=frisch)
+        assert gelesen and gelesen.daten == b"x" * 5000 and not gelesen.fassung.startswith("W/")
+        blob.schreiben("drive/k/a", b"y" * 5000, nur_wenn=gelesen.fassung)
+
+
+def test_all_of_drive_on_a_rebuilt_vercel(
+        vercel: Vercel, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Die anderen Tests nehmen einen Ordner. Der ist nachsichtiger als der echte Speicher."""
+    monkeypatch.delenv("DRIVE_ORDNER")
+    monkeypatch.setattr(speicher, "_BLOB", _blob(vercel))
+    uhr = [time.monotonic()]
+    monkeypatch.setattr("drive.ablage.time.monotonic", lambda: uhr[0])
+    tablet, handy = Geraet().konto("Jo"), Geraet()
+    ids = []
+    for n in range(12):
+        tablet.json("POST", "/api/ordner", {"tat": "neu", "name": f"Ordner {n}", "in": ""})
+        assert tablet.status == 200, n
+        ids.append(tablet.hoch(f"datei {n}.txt", b"hallo " * n + b"!")["id"])
+        uhr[0] += 60 * (n % 2)  # Mal ist der Stand noch gemerkt, mal kommt er aus dem Speicher.
+    assert len(vercel.dateien[f"drive/k/{tablet.wer}"]) > 3000
+    gross = bytes(range(256)) * 40_000
+    ids.append(tablet.hoch("film.mp4", gross)["id"])
+    handy.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
+    assert handy.ruf("GET", f"/api/datei/{ids[-1]}") == gross
+    handy.json("POST", "/api/dateien", {"tat": "loeschen", "ids": ids[:6]})
+    assert handy.status == 200
+    uhr[0] += 60
+    assert len(tablet.liste()["dateien"]) == 7
+    link = tablet.json("POST", "/api/teilen", {"tat": "neu", "ids": ids[-1:], "tage": 1, "mal": 1})
+    gast = Geraet()
+    weg = gast.json("POST", "/api/geteilt/holen", {"marke": link["marke"], "nr": 0})["weg"]
+    assert gast.ruf("GET", weg) == gross
+    tablet.json("POST", "/api/konto/loeschen", {"passwort": PASSWORT})
+    assert tablet.status == 200 and list(vercel.dateien) == ["drive/konten"]
+    assert ablage.wurzel() == "drive/"
 
 
 def test_only_answers_from_the_cache_are_free(vercel: Vercel) -> None:
