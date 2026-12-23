@@ -6,8 +6,9 @@ aber der Speicher ist dann 30 Tage lang fuer *alle* gesperrt, bei zu vielen Date
 andere Projekt desselben Vercel-Kontos. Darum zaehlt Drive alles mit und sichert jedem Konto Platz
 und Verbrauch hier in Schritten zu. Die Summe bleibt immer unter der Grenze.
 
-Niemand verdraengt andere: Die 80-%-Regel gilt je Konto (siehe ``ablage``). Ist der gemeinsame
-Speicher voll, nimmt Drive nichts mehr an, loescht aber nie fremde Dateien.
+Jedes Konto darf den ganzen Speicher nutzen, aber alle teilen ihn sich. Ist er voll, macht ein Konto
+fuer seine neue Datei mit den *eigenen* aeltesten Platz (siehe ``ablage``). Fremde Dateien loescht
+Drive dafuer nie.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterable
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from drive import krypto, speicher
 from drive.gemeinsam import TAG, Bremse, Fehler, wurzel, zahl
@@ -39,6 +40,8 @@ ABSCHNITT = 10 * TAG
 ABSCHNITTE = 4
 #: Mehr neue Konten am Tag gibt es nicht -- sonst legt ein Programm Tausende an.
 NEU_AM_TAG = 10
+KEIN_PLATZ = ("Der gemeinsame Speicher ist gerade voll. Lösch etwas oder versuch es später noch "
+              "einmal.")
 _MONATE = ("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September",
            "Oktober", "November", "Dezember")
 
@@ -50,6 +53,15 @@ class Aufgebraucht(Fehler):
         super().__init__(text, 507)
 
 
+class Zusage(NamedTuple):
+    """Was einem Konto zusteht."""
+
+    platz: int
+    #: Mehr Platz ist fuer dieses Konto gerade nicht zu haben. Den Rest belegen andere.
+    frei: int
+    verbrauch: Verbrauch
+
+
 def gesamt() -> int:
     """So viel passt insgesamt hinein. Vorgabe 1 GB -- so viel ist bei Vercel kostenlos."""
     return zahl("DRIVE_SPEICHER_MB", 1000, 50, 1_000_000) * 1_000_000
@@ -57,7 +69,7 @@ def gesamt() -> int:
 
 def je_konto() -> int:
     """So viel bekommt ein Konto."""
-    return min(gesamt(), zahl("DRIVE_KONTO_MB", 250, 20, 1_000_000) * 1_000_000)
+    return min(gesamt(), zahl("DRIVE_KONTO_MB", 1000, 20, 1_000_000) * 1_000_000)
 
 
 def grenzen(reserve: bool = False) -> Verbrauch:
@@ -299,28 +311,29 @@ def _wann_wieder(register: Register, art: int) -> str:
     return f"{tag.tm_mday}. {_MONATE[tag.tm_mon - 1]}"
 
 
-def reservieren(wer: str, platz: int, bedarf: Verbrauch, *,
-                reserve: bool = False) -> tuple[int, Verbrauch]:
+def reservieren(wer: str, platz: int, bedarf: Verbrauch, *, notfalls: int | None = None,
+                reserve: bool = False) -> Zusage:
     """Sichert dem Konto Platz und Verbrauch zu. Returns: was ihm jetzt zusteht.
 
     *bedarf*: alles, was es im laufenden Abschnitt verbraucht hat und gleich verbrauchen will.
+    *notfalls*: So wenig Platz reicht zur Not, weil es dafuer eigene alte Dateien loescht. Dann
+    steht ihm vielleicht weniger zu als *platz*.
     """
     bis, text, art, menge = _AUS.get((wer, reserve), (0.0, "", 0, 0))
     if time.monotonic() < bis and bedarf[art] >= menge:
         raise Aufgebraucht(text)
     zaehlen(wer, lesen=1)
 
-    def tun(register: Register) -> tuple[int, Verbrauch]:
+    def tun(register: Register) -> Zusage:
         konto = register["konten"].get(wer)
         if konto is None:
             raise Fehler("Dieses Konto gibt es nicht mehr.", 401)
+        uebrig = max(0, gesamt() * 93 // 100 - sum(
+            k["platz"] for i, k in register["konten"].items() if i != wer))
         if platz > konto["platz"] and not reserve:
-            frei = gesamt() * 93 // 100 - sum(k["platz"] for i, k in register["konten"].items()
-                                              if i != wer)
-            if platz > frei:
-                raise Fehler("Der gemeinsame Speicher ist gerade voll. Lösch etwas oder versuch "
-                             "es später noch einmal.", 507)
-            konto["platz"] = min(frei, _stufe(platz, STUFE_PLATZ))
+            if (platz if notfalls is None else notfalls) > uebrig:
+                raise Fehler(KEIN_PLATZ, 507)
+            konto["platz"] = min(uebrig, _stufe(platz, STUFE_PLATZ))
         alle, verbraucht = grenzen(reserve), _verbraucht(register)
         hat = list(konto["v"].get(str(abschnitt()), [0, 0, 0]))
         for n, braucht in enumerate(bedarf):
@@ -340,7 +353,7 @@ def reservieren(wer: str, platz: int, bedarf: Verbrauch, *,
             hat[n] = min(frei, braucht + max(STUFEN[n], braucht // 4))
         if any(hat):
             konto["v"][str(abschnitt())] = hat
-        return konto["platz"], hat
+        return Zusage(konto["platz"], uebrig, hat)
     return aendern(tun)
 
 

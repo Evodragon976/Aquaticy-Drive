@@ -1,7 +1,8 @@
 // Aquaticy Drive im Browser: Dateien, Hochladen, Zusammenfassen, Links und Einstellungen.
 
-import { $, SVG, bild, dateienText, el, groesse, knopf, ladenVon, merken, rufen, rund, tag, tageBis,
-  zahlwort } from "/gemeinsam.js";
+import { $, SVG, bild, dateienText, el, fensterZu, groesse, knopf, kopfzeile, ladenVon, merken,
+  oeffnen, rufen, rund, schliessen, tag, tageBis, torStellen, torVerbinden, zahlwort }
+  from "/gemeinsam.js";
 
 const ARTEN = [["bild", "Bilder"], ["video", "Videos"], ["dokument", "Dokumente"],
   ["audio", "Audio"], ["andere", "Andere"]];
@@ -62,57 +63,16 @@ async function machen(tun) {
 
 // -- Anmelden -------------------------------------------------------------------------------------
 
-/** Zeigt die Anmeldung. art: "anmelden" oder "neu" (Konto anlegen). */
+/** Zeigt die Anmeldung statt der Dateien. art: "anmelden" oder "neu" (Konto anlegen). */
 function torZeigen(art) {
   daten = null;
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   $("app").hidden = true;
   $("tor").hidden = false;
-  const neu = art === "neu";
-  $("tor-form").dataset.art = art;
-  $("tor-titel").textContent = neu ? "Konto anlegen" : "Aquaticy Drive";
-  $("tor-text").textContent = neu
-    ? "Kostenlos und ohne E-Mail-Adresse. Nur du siehst deine Dateien."
-    : "Melde dich an. Dann siehst du deine Dateien auf jedem Gerät.";
-  $("tor-knopf").textContent = neu ? "Konto anlegen" : "Anmelden";
-  $("tor-hinweis").hidden = !neu;
-  $("tor-frage").textContent = neu ? "Du hast schon ein Konto?" : "Noch kein Konto?";
-  $("tor-wechsel").textContent = neu ? "Anmelden" : "Konto anlegen";
-  const passwort = $("tor-form").elements.passwort;
-  passwort.value = "";
-  passwort.autocomplete = neu ? "new-password" : "current-password";
-  $("tor-fehler").textContent = "";
+  torStellen(art);
 }
 
-$("tor-wechsel").addEventListener("click", () => {
-  torZeigen($("tor-form").dataset.art === "neu" ? "anmelden" : "neu");
-  $("tor-form").elements.name.focus();
-});
-$("tor-zeigen").addEventListener("click", () => {
-  const feld = $("tor-form").elements.passwort;
-  const sichtbar = feld.type === "password";
-  feld.type = sichtbar ? "text" : "password";
-  $("tor-zeigen").textContent = sichtbar ? "Verbergen" : "Anzeigen";
-  $("tor-zeigen").setAttribute("aria-pressed", String(sichtbar));
-});
-
-$("tor-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const felder = $("tor-form").elements;
-  const neu = $("tor-form").dataset.art === "neu";
-  $("tor-knopf").disabled = true;
-  $("tor-fehler").textContent = "";
-  try {
-    await api(neu ? "/api/registrieren" : "/api/anmelden",
-      { name: felder.name.value, passwort: felder.passwort.value });
-    felder.passwort.value = "";
-    await laden();
-  } catch (fehler) {
-    $("tor-fehler").textContent = fehler.message;
-  } finally {
-    $("tor-knopf").disabled = false;
-  }
-});
+torVerbinden(() => laden());
 
 // -- Liste laden und zeigen -----------------------------------------------------------------------
 
@@ -288,13 +248,16 @@ function hinweisZeigen() {
     return;
   }
   if (!gesehen && !neu.length) merken("gesehen", "1");
-  const { belegt, grenze, schwelle } = daten.speicher;
-  if (!belegtVon && belegt / grenze >= schwelle - 0.08
+  const { belegt, grenze, schwelle, frei } = daten.speicher;
+  // Haben andere viel belegt, ist frueher Schluss als bei der eigenen Grenze.
+  const eng = frei < grenze * schwelle;
+  if (!belegtVon && belegt && belegt >= Math.min(frei, grenze * schwelle) - grenze * 0.08
     && merken("gewarnt") !== new Date().toDateString()) {
     merken("gewarnt", new Date().toDateString());
-    const prozent = Math.round((belegt / grenze) * 100);
-    melden("Dein Speicher ist zu " + prozent + " % voll. Ab " + Math.round(schwelle * 100)
-      + " % löscht Drive deine ältesten Dateien ohne Stern.", "");
+    melden(eng ? "Der gemeinsame Speicher aller Konten ist fast voll. Für neue Dateien löscht Drive "
+      + "bald deine ältesten ohne Stern."
+      : "Dein Speicher ist zu " + Math.round((belegt / grenze) * 100) + " % voll. Ab "
+      + Math.round(schwelle * 100) + " % löscht Drive deine ältesten Dateien ohne Stern.", "");
   }
 }
 
@@ -377,7 +340,7 @@ function leerZeigen(w, suche, anzahl) {
   if (anzahl) return;
   const texte = {
     suche: ["Keine Datei mit diesem Namen", "Die Suche schaut nur in die Namen, nicht in den Inhalt."],
-    geteilt: ["Noch nichts geteilt", "Öffne eine Datei und tippe auf „Link teilen“. Wer den Link hat, kann sie herunterladen."],
+    geteilt: ["Noch nichts geteilt", "Öffne eine Datei und tippe auf „Link teilen“. Wer den Link hat, kann sie ansehen und herunterladen."],
     favoriten: ["Noch keine Favoriten", "Tippe bei einer Datei auf den Stern. Dann löscht Drive sie nie von selbst."],
     art: ["Hier ist noch nichts", "Lade etwas hoch. Drive sortiert es von selbst ein."],
     ordner: ["Der Ordner ist leer", "Lade etwas hoch oder verschiebe Dateien hierher."],
@@ -424,43 +387,6 @@ function auswahlZeigen() {
 
 // -- Fenster --------------------------------------------------------------------------------------
 
-/** Oeffnet ein Fenster. Zurueck am Handy schliesst es, statt die App zu verlassen. */
-function oeffnen(fenster) {
-  if (fenster.open) return;
-  fenster.showModal();
-  if (fenster !== $("frage")) history.pushState({ fenster: fenster.id }, "");
-}
-
-function schliessen() {
-  const auf = [...document.querySelectorAll("dialog[open]")];
-  if (!auf.length) return;
-  if (auf.some((d) => d !== $("frage")) && history.state?.fenster) history.back();
-  for (const d of auf) d.close();
-}
-
-window.addEventListener("popstate", () => {
-  const soll = history.state?.fenster;
-  for (const d of document.querySelectorAll("dialog[open]")) if (d.id !== soll) d.close();
-});
-for (const fenster of document.querySelectorAll("dialog")) {
-  fenster.addEventListener("click", (e) => {
-    if (e.target !== fenster) return;
-    const r = fenster.getBoundingClientRect();
-    const drin = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top
-      && e.clientY <= r.bottom;
-    if (!drin) fensterZu(fenster);
-  });
-  fenster.addEventListener("cancel", (e) => {
-    e.preventDefault();
-    fensterZu(fenster);
-  });
-}
-
-function fensterZu(fenster) {
-  if (fenster !== $("frage") && history.state?.fenster === fenster.id) history.back();
-  fenster.close();
-}
-
 $("blatt").addEventListener("close", () => {
   if ($("blatt").open) return; // schon wieder offen: Das Ereignis kommt erst nach dem Schliessen
   offen = "";
@@ -470,10 +396,6 @@ $("blatt").addEventListener("close", () => {
 $("frage").addEventListener("close", () => {
   if (!$("frage").open) $("frage").replaceChildren();
 });
-
-const kopfzeile = (fenster, titel, ...mehr) => el("header", {},
-  el("h2", { class: "kurz", text: titel }), ...mehr,
-  rund("zu", "Schließen", () => fensterZu(fenster)));
 
 /** Eine Rueckfrage. `feld` ist ein Textfeld, `inhalt` freier Inhalt. */
 function fragen({ titel, text, feld, ja, rot, tun, mehr = [], inhalt, zu = "Abbrechen" }) {
@@ -707,7 +629,8 @@ function wache(d) {
 
 // -- Links ----------------------------------------------------------------------------------------
 
-const linkAdresse = (l) => location.origin + "/t#" + l.marke;
+// Vercel schuetzt alle Adressen ausser der oeffentlichen mit einer eigenen Anmeldung.
+const linkAdresse = (l) => (daten.adresse || location.origin) + "/t#" + l.marke;
 
 async function kopieren(text, k) {
   const vorher = k.lastChild.textContent;
@@ -739,7 +662,7 @@ function linkListe(links, mitNamen = false) {
     mitNamen ? el("b", { class: "kurz", text: namen(l) }) : null,
     el("p", { class: "leise fein", text: [l.dateien.length > 1 ? dateienText(l.dateien.length) : "",
       "gilt noch " + zahlwort(tageBis(l.bis), "1 Tag", "Tage"),
-      l.zahl + " von " + l.hoechstens + " Downloads", l.passwort ? "mit Passwort" : ""]
+      l.zahl + " von " + l.hoechstens + " Mal geöffnet", l.passwort ? "mit Passwort" : ""]
       .filter(Boolean).join(" · ") }),
     linkFeld(l), knopf("muell", "Link löschen", () => linkLoeschen(l)))));
 }
@@ -771,16 +694,19 @@ function linkMachen(ids) {
   };
   const [tageFeld, tage] = wahl("Wie lange gilt der Link?",
     [["1", "1 Tag"], ["7", "7 Tage"], ["30", "30 Tage"]], "7");
-  const [malFeld, mal] = wahl("Wie oft darf man herunterladen?",
+  const [malFeld, mal] = wahl("Wie oft darf man " + (ids.length === 1 ? "die" : "jede")
+    + " Datei öffnen?",
     [["1", "1-mal"], ["5", "5-mal"], ["20", "20-mal"], ["100", "100-mal"]], "20");
   const passwort = el("input", { type: "text", autocomplete: "off", maxlength: "200",
     placeholder: "Ohne Passwort", autocapitalize: "off", spellcheck: "false" });
   const zurueck = offen;
+  const ansehbar = ids.some((id) => datei(id).ansehbar);
   fragen({
     titel: ids.length === 1 ? "Link für „" + datei(ids[0]).name + "“"
       : "Link für " + dateienText(ids.length),
     text: "Wer den Link hat, kann die " + (ids.length === 1 ? "Datei" : "Dateien")
-      + " herunterladen, auch ohne Konto.",
+      + (ansehbar ? " ansehen und" : "") + " herunterladen, auch ohne Konto."
+      + (ansehbar ? " Beides zusammen zählt einmal." : ""),
     inhalt: el("div", { class: "felder" }, tageFeld, malFeld,
       el("label", {}, "Passwort (wenn du willst)", passwort)),
     ja: "Link machen",
@@ -1055,7 +981,7 @@ async function einerHoch(u) {
     u.knopf.hidden = true;
     const ende = await fertigMelden(marke, await kleines);
     marke = "";
-    const weg = ende.geloescht.length;
+    const weg = start.geloescht.length + ende.geloescht.length;
     uploadEnde(u, "gut", weg ? "Fertig. Platz gemacht: " + dateienText(weg) + " gelöscht"
       : "Fertig und geprüft");
   } catch (fehler) {
@@ -1129,6 +1055,8 @@ function standbild(url) {
 
 // -- Einstellungen --------------------------------------------------------------------------------
 
+const GRUENDE = { frist: ", weil die Frist um war", voll: ", weil dein Speicher voll war",
+  eng: ", weil der gemeinsame Speicher voll war", virus: ", weil ein Schadprogramm darin war" };
 const fristText = (t) => (t === 0 ? "Nie nach Zeit" : t === 365 ? "Nach 1 Jahr"
   : "Nach " + t + " Tagen");
 
@@ -1185,7 +1113,9 @@ function einstellungen() {
       el("div", { class: "block" }, el("h2", { text: "Speicher" }), streifen,
         el("p", { text: groesse(belegt) + " von " + groesse(grenze) + " belegt" }), legende,
         el("p", { class: "leise", text: "Ab " + Math.round(schwelle * 100)
-          + " % löscht Drive deine ältesten Dateien. Dateien mit Stern bleiben immer da." })),
+          + " % löscht Drive deine ältesten Dateien. Den Speicher teilen sich alle Konten. Ist er "
+          + "früher voll, löscht Drive für neue Dateien deine ältesten. Die Dateien von anderen "
+          + "löscht es dafür nie. Dateien mit Stern bleiben immer da." })),
       daten.links.length ? el("div", { class: "block" }, linkListe(daten.links, true)) : null,
       el("div", { class: "block" }, el("h2", { text: "Dateien automatisch löschen" }),
         el("label", {}, "Wann?", frist),
@@ -1200,8 +1130,7 @@ function einstellungen() {
         el("p", { class: "leise", text: "Automatisch richtet sich nach deinem Gerät." })),
       daten.protokoll.length ? el("div", { class: "block" }, el("h2", { text: "Zuletzt automatisch gelöscht" }),
         el("ul", { class: "protokoll" }, ...daten.protokoll.slice(0, 8).map((p) => el("li", {}, p.name,
-          el("small", { text: tag(p.wann) + { voll: ", weil dein Speicher voll war",
-            virus: ", weil ein Schadprogramm darin war" }[p.grund] || ", weil die Frist um war" }))))) : null,
+          el("small", { text: tag(p.wann) + (GRUENDE[p.grund] || GRUENDE.frist) }))))) : null,
       app ? null : el("div", { class: "block" }, el("h2", { text: "Als App" }),
         el("p", { class: "leise", text: "iPhone und iPad: Tippe auf Teilen, dann auf „Zum Home-Bildschirm“. Android: Öffne das Menü und tippe auf „App installieren“." })),
       passwort,

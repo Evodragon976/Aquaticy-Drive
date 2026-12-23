@@ -22,9 +22,16 @@
   <symbol id="i-runter" viewBox="0 0 24 24"><path d="M12 5v11m-4.5-4.5L12 16l4.5-4.5M5 15v3a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 18v-3"/></symbol>
   <symbol id="i-schild" viewBox="0 0 24 24"><path d="M12 3.5 19 6v5.5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="m9 12 2.2 2.2L15 10"/></symbol>
   <symbol id="i-achtung" viewBox="0 0 24 24"><path d="M12 4.5 20.5 19h-17zM12 10v4M12 16.5h.01"/></symbol>
+  <symbol id="i-auge" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-auf" viewBox="0 0 24 24"><path d="M13.5 5H19v5.5M19 5l-8 8M17 14v3.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 5 17.5v-9A1.5 1.5 0 0 1 6.5 7H10"/></symbol>
+  <symbol id="i-zu" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 </svg>
 <main class="teilseite">
-  <a class="marke" href="/"><img src="/logo.png" alt="" width="34" height="34"><span>Aquaticy <b>Drive</b></span></a>
+  <header class="teilkopf">
+    <a class="marke" href="/"><img src="/logo.png" alt="" width="34" height="34"><span>Aquaticy <b>Drive</b></span></a>
+    <button id="anmelden" class="knopf" type="button">Anmelden</button>
+    <a id="mein" class="knopf" href="/" hidden>Mein Drive</a>
+  </header>
   <h1 id="titel">Einen Moment …</h1>
   <p id="text" class="leise"></p>
   <form id="schloss" class="teilschloss" hidden>
@@ -35,8 +42,27 @@
   <div id="dateien" class="dateien liste"></div>
   <div id="alle"></div>
   <p id="wache" class="wache" hidden></p>
-  <p class="leise fein">Mit Aquaticy Drive lädst du Dateien hoch und holst sie auf jedem Gerät ab. <a href="/">Mehr ansehen</a></p>
+  <p id="ohne-konto" class="leise fein">Zum Ansehen und Herunterladen brauchst du kein Konto. Mit einem Konto kannst du selbst Dateien hochladen und teilen. <button id="konto-neu" class="textknopf" type="button">Konto anlegen</button></p>
 </main>
+<dialog id="blatt" class="blatt ganz" aria-label="Datei"></dialog>
+<dialog id="tor" class="frage" aria-labelledby="tor-titel">
+  <form id="tor-form" class="tor-karte" novalidate data-titel="Anmelden"
+    data-text="Hier kommst du in dein eigenes Drive. Für die geteilten Dateien brauchst du das nicht.">
+    <h2 id="tor-titel"></h2>
+    <p id="tor-text" class="leise"></p>
+    <label>Name<input name="name" autocomplete="username" autocapitalize="words" required maxlength="40"></label>
+    <div class="mit-knopf">
+      <label for="tor-passwort">Passwort für dein Konto</label>
+      <button type="button" id="tor-zeigen" class="textknopf" aria-pressed="false">Anzeigen</button>
+      <input id="tor-passwort" name="passwort" type="password" required maxlength="200">
+    </div>
+    <p id="tor-hinweis" class="leise fein">Mindestens 10 Zeichen. Merk es dir gut: Ein vergessenes Passwort lässt sich nicht zurücksetzen.</p>
+    <p id="tor-fehler" class="fehler" role="alert"></p>
+    <button class="knopf voll" type="submit" id="tor-knopf"></button>
+    <button class="knopf" type="button" id="tor-zu">Ohne Konto weiter</button>
+    <p class="leise"><span id="tor-frage"></span> <button type="button" id="tor-wechsel" class="textknopf"></button></p>
+  </form>
+</dialog>
 <noscript>Diese Seite braucht JavaScript.</noscript>
 <script src="/teilen.js" type="module"></script>
 </body>

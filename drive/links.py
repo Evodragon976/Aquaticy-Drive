@@ -1,11 +1,16 @@
-"""Dateien per Link teilen: wer den Link hat, kann genau diese Dateien herunterladen.
+"""Dateien per Link teilen: Wer den Link hat, kann genau diese Dateien ansehen und herunterladen.
+Ein Konto braucht es dafuer nicht.
 
 Der Link endet auf ``#<Marke>``. Alles hinter ``#`` schickt der Browser nie an einen Server -- es
 steht also in keinem Protokoll. Die Marke besteht aus Konto, 128 Bit Zufall und einer Unterschrift;
 geratene Marken fallen auf, ohne dass Drive dafuer im Speicher nachsieht.
 
-Ein Link gilt hoechstens 30 Tage und fuer eine feste Zahl von Downloads. Mit Passwort geht er erst
+Ein Link gilt hoechstens 30 Tage und fuer eine feste Zahl von Abrufen. Mit Passwort geht er erst
 nach dem Passwort auf. Teilen laesst sich nur, was Ai-guard und ClamAV fuer sauber halten.
+
+Ein Abruf (``holen``) gibt zwei Karten aus: eine zum Ansehen und eine zum Herunterladen. Beide haben
+ihre eigene Menge. Sonst bliebe nach einem Video, in dem jemand hin und her springt, fuer den
+Download nichts uebrig -- und der braeche mittendrin ab.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ from collections import OrderedDict
 from typing import Any
 
 from drive import ablage, krypto
+from drive.arten import ansehen_als
 from drive.gemeinsam import TAG, Bremse, Fehler, Stand
 from drive.konto import schloss, stimmt
 
@@ -32,8 +38,21 @@ MIN_PASSWORT = 6
 #: Datei hoechstens dreimal aus: Das reicht, um einen abgebrochenen Download fortzusetzen.
 HOLEN = 30 * 60
 HOLEN_MAL = 3
+#: Ansehen dauert laenger (Film, Hoerbuch). Kleine Dateien darf man achtmal ansehen, grosse zweimal
+#: und dazu springen: Ein Video laedt nach jedem Sprung neu.
+ANSEHEN = 3 * 3600
+ANSEHEN_MAL = 8
+ANSEHEN_GROSS = 2
+ANSEHEN_MEHR = 40_000_000
 
-_BESUCH = Bremse(120, 600, "Zu viele Zugriffe. Warte ein paar Minuten.")
+_ZU_VIEL = "Zu viele Zugriffe. Warte ein paar Minuten."
+_BESUCH = Bremse(120, 600, _ZU_VIEL)
+#: Vorschaubilder: zwanzig je Seite. Sie haben keine eigene Menge, darum bremst hier die Zahl.
+_BILDER = Bremse(300, 600, _ZU_VIEL)
+#: Wer eine Karte hat, ist schon gezaehlt, und die Karte hat ihre Menge. Zwanzig Fotos ansehen und
+#: herunterladen sind schnell vierzig Anfragen, und hinter einer Adresse sitzt oft eine ganze
+#: Familie oder Schule.
+_KARTEN = Bremse(900, 600, _ZU_VIEL)
 _RATEN = Bremse(8, 15 * 60)
 _RATEN_LINK = Bremse(60, 15 * 60)
 
@@ -175,14 +194,18 @@ def oeffnen(text: Any, passwort: Any, ausweis: Any, ip: str) -> dict[str, Any]:
             raise Fehler("Das Passwort stimmt nicht.", 403)
         ausweis = krypto.marke("linkausweis", _ausweis(kennung, link), 3600)
     dateien = [{"nr": nr, "name": d["name"], "groesse": d["groesse"], "art": d["art"],
+                "ansehen": ansehen_als(d["name"], d["mime"]),
                 "bild": _karte("linkbild", wer, kennung, i) if d.get("vorschau") else ""}
                for nr, i, d in _zeigbar(stand, link)]
     return {"passwort": False, "ausweis": ausweis if link["schloss"] else "", "bis": link["bis"],
             "uebrig": max(0, _hoechstens(link) - link["zahl"]), "dateien": dateien}
 
 
-def _karte(zweck: str, wer: str, kennung: str, datei: str) -> str:
-    return krypto.marke(zweck, {"k": wer, "l": kennung, "d": datei}, HOLEN)
+def _karte(zweck: str, wer: str, kennung: str, datei: str, dauer: int = HOLEN) -> str:
+    # Der Zufall macht jede Karte einmalig. Sonst teilten sich alle, die in derselben Sekunde
+    # auf den Link tippen, eine einzige Menge.
+    return krypto.marke(zweck, {"k": wer, "l": kennung, "d": datei, "z": secrets.token_hex(6)},
+                        dauer)
 
 
 def _noch_frei(link: dict[str, Any]) -> None:
@@ -190,43 +213,58 @@ def _noch_frei(link: dict[str, Any]) -> None:
         raise Fehler("Dieser Link ist aufgebraucht. Frag die Person, von der du ihn hast.", 410)
 
 
-def holen(text: Any, nr: Any, ausweis: Any, ip: str) -> str:
-    """Zaehlt einen Download. Returns: die Karte, mit der der Browser die Datei holt."""
+def holen(text: Any, nr: Any, ausweis: Any, ip: str) -> tuple[str, str]:
+    """Zaehlt einen Abruf. Returns: die Karte zum Herunterladen und die zum Ansehen (leer, wenn der
+    Browser so eine Datei nicht zeigen kann)."""
     wer, kennung, stand, link = _finden(text, ip)
     if not _aufgeschlossen(kennung, link, ausweis):
         raise Fehler("Gib zuerst das Passwort ein.", 403)
-    datei = next((i for n, i, _ in _zeigbar(stand, link) if type(nr) is int and n == nr), "")
+    datei, eintrag = next(((i, d) for n, i, d in _zeigbar(stand, link)
+                           if type(nr) is int and n == nr), ("", {}))
     if not datei:
         raise Fehler("Diese Datei gibt es nicht mehr.", 404)
     _noch_frei(link)  # Die Zahl waechst nur. Ist hier Schluss, dann auch im neuesten Stand.
 
     def tun(stand: Stand) -> None:
-        eintrag = stand["links"].get(kennung)
-        if not eintrag:
+        jetzt = stand["links"].get(kennung)
+        if not jetzt:
             raise Fehler(_WEG, 404)
-        _noch_frei(eintrag)
-        eintrag["zahl"] += 1
+        _noch_frei(jetzt)
+        jetzt["zahl"] += 1
     try:
         ablage.aendern(wer, tun)
     except Fehler as exc:
         # Gruende aus dem Konto (Monat aufgebraucht, zu viel los) gehen Fremde nichts an.
         raise exc if exc.status in (404, 410) else Fehler(PAUSE, 503) from exc
-    return _karte("linkdatei", wer, kennung, datei)
+    zeigbar = ansehen_als(eintrag["name"], eintrag["mime"])
+    return (_karte("linkdatei", wer, kennung, datei),
+            _karte("linkansehen", wer, kennung, datei, ANSEHEN) if zeigbar else "")
 
 
-#: Karte -> so viele Bytes hat dieser Server damit schon ausgeliefert.
+#: Karte -> so viele Bytes sind dafuer schon geflossen.
 _GEHOLT: OrderedDict[str, int] = OrderedDict()
 _SPERRE = threading.Lock()
 
 
-def geholt(karte: str, menge: int, groesse: int) -> None:
-    """Zaehlt mit, was eine Karte ausliefert. Sonst waere ein Link fuer *einen* Download fuer
-    beliebig viele gut. Ohne *menge*: Darf noch ein Download beginnen?"""
+def _hoechstmenge(zweck: str, groesse: int) -> int:
+    """Jede Datei fliesst zweimal: aus dem Speicher und zum Geraet."""
+    if zweck == "linkansehen":
+        return 2 * min(ANSEHEN_MAL * groesse, ANSEHEN_GROSS * groesse + ANSEHEN_MEHR)
+    return 2 * HOLEN_MAL * groesse
+
+
+def geholt(zweck: str, karte: str, menge: int, groesse: int) -> None:
+    """Zaehlt mit, was fuer eine Karte fliesst -- bevor es fliesst. Sonst waere ein Link fuer
+    *einen* Abruf fuer beliebig viele gut.
+
+    Es zaehlt auch, was aus dem Speicher kommt: Wer immer nur nach einem Byte fragt, holt jedes Mal
+    einen ganzen Teil heraus. Unter null: angemeldet, aber doch nicht gebraucht.
+    """
     with _SPERRE:
-        bisher = _GEHOLT.get(karte, 0) + menge
-        if bisher >= HOLEN_MAL * groesse + (menge > 0):
+        summe = _GEHOLT.get(karte, 0) + menge
+        if menge > 0 and summe > _hoechstmenge(zweck, groesse):
             raise Fehler("Diese Adresse ist aufgebraucht. Öffne den Link noch einmal.", 410)
-        _GEHOLT[karte] = bisher
+        _GEHOLT[karte] = summe
         _GEHOLT.move_to_end(karte)
         while len(_GEHOLT) > 2000:
             _GEHOLT.popitem(last=False)
@@ -238,18 +276,15 @@ def einloesen(zweck: str, karte: str, ip: str) -> tuple[str, str, dict[str, Any]
         angaben = krypto.marke_lesen(zweck, karte)
     except krypto.KryptoFehler as exc:
         raise Fehler("Diese Adresse gilt nicht mehr. Öffne den Link noch einmal.", 404) from exc
-    _BESUCH.zugriff(ip)
+    (_BILDER if zweck == "linkbild" else _KARTEN).zugriff(ip)
     wer, kennung, datei = str(angaben["k"]), str(angaben["l"]), str(angaben["d"])
 
     def tun(stand: Stand) -> dict[str, Any]:
-        link = stand.get("links", {}).get(kennung)
-        eintrag = stand["dateien"].get(datei)
-        if not link or datei not in link["dateien"] or not eintrag or not ablage.teilbar(eintrag):
+        link, eintrag = _gueltig(stand, kennung), stand["dateien"].get(datei)
+        if datei not in link["dateien"] or not eintrag or not ablage.teilbar(eintrag):
             raise Fehler(_WEG, 404)
         return dict(eintrag)
     try:
-        eintrag = ablage.nachsehen(wer, tun, fremd=True)
+        return wer, datei, ablage.nachsehen(wer, tun, fremd=True)
     except Fehler as exc:
         raise Fehler(_WEG, 404) from exc
-    geholt(karte, 0, int(eintrag["groesse"]))
-    return wer, datei, eintrag

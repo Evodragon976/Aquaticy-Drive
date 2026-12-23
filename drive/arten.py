@@ -21,6 +21,9 @@ ANZEIGEN: dict[str, str] = {
     "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg", "flac": "audio/flac",
 }
 
+#: Reiner Text. Den zeigt die Seite Zeichen fuer Zeichen an. HTML und SVG fehlen mit Absicht.
+TEXT = frozenset("txt md csv tsv json xml log ics yaml yml ini tex".split())
+
 
 def endung(name: str) -> str:
     stamm, punkt, ende = name.rpartition(".")
@@ -101,3 +104,14 @@ def mime_von(name: str, kopf: bytes) -> str:
     if ende in ANZEIGEN and erkannt(kopf) in _PASST[ende]:
         return ANZEIGEN[ende]
     return "application/octet-stream"
+
+
+def ansehen_als(name: str, mime: str) -> str:
+    """Wie ein Browser die Datei zeigen kann: bild, video, audio, pdf, text -- oder "" (gar nicht).
+
+    *mime* stammt aus ``mime_von``, passt also zum Inhalt.
+    """
+    if mime in ANZEIGEN.values():
+        art = mime.partition("/")[0]
+        return {"image": "bild", "application": "pdf"}.get(art, art)
+    return "text" if endung(name) in TEXT else ""

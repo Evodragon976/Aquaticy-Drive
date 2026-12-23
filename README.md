@@ -8,15 +8,16 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 - **Eigenes Konto für alle:** Name und Passwort reichen, ohne E-Mail-Adresse. Jeder sieht nur die
   eigenen Dateien.
 - **Hochladen und abholen:** Bilder, Videos, Dokumente und alles andere, je Datei bis 100 MB.
-- **Per Link teilen:** Wer den Link hat, kann die Datei herunterladen, auch ohne Konto. Du
-  bestimmst, wie lange und wie oft, und wenn du willst mit Passwort.
+- **Per Link teilen:** Wer den Link hat, kann die Datei ansehen und herunterladen, ohne Konto.
+  Anmelden geht dort auch, muss aber niemand. Du bestimmst, wie lange und wie oft, und wenn du
+  willst mit Passwort.
 - **Ordnen:** Ordner, Suche, Sortieren und Ansichten für Bilder, Videos, Dokumente und Audio.
 - **Ai-guard und ClamAV prüfen jede Datei**, bevor sie in dein Drive kommt. Schadprogramme werden
   sofort gelöscht. Bei Verdacht warnt Ai-guard dich vor dem Herunterladen.
 - **Zusammenfassen:** Aquaticy Standard und Aquaticy Max sagen dir, worum es in einer Datei geht.
   Du kannst auch Fragen zur Datei stellen oder nur den Text öffnen.
-- **Platz schaffen:** Jedes Konto hat 250 MB. Ab 80 % löscht Drive deine ältesten Dateien. Außerdem
-  hat jede Datei eine Frist (am Anfang 90 Tage, änderbar in den Einstellungen).
+- **Platz schaffen:** Jedes Konto hat bis zu 1000 MB. Ab 80 % löscht Drive deine ältesten Dateien.
+  Außerdem hat jede Datei eine Frist (am Anfang 90 Tage, änderbar in den Einstellungen).
 - **Favoriten bleiben:** Dateien mit Stern löscht Drive nie von selbst.
 - **Hell oder Schwarz:** Wähle das Aussehen in den Einstellungen. Automatisch richtet es sich nach
   deinem Gerät.
@@ -30,6 +31,11 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 - ClamAV kennt Millionen Viren, Ai-guard typische Tricks. Einen **ganz neuen Virus** können beide
   übersehen. Öffne nur, was du kennst.
 - Teilen geht nur mit Dateien, bei denen beide nichts gefunden haben.
+- Hinter einem Link zeigt der Browser Bilder, Videos, Musik, PDF und reinen Text. Word, Excel und
+  alles andere lädt man herunter.
+- Ansehen und einmal Herunterladen zählen beim Link zusammen einmal.
+- Den Speicher teilen sich alle Konten. Ist er voll, löscht Drive für deine neue Datei deine eigenen
+  ältesten Dateien, nie die von anderen. Dateien mit Stern bleiben.
 - Ein vergessenes Passwort lässt sich **nicht zurücksetzen**.
 - Gelöscht ist gelöscht: Es gibt keinen Papierkorb.
 
@@ -60,15 +66,18 @@ Lesezugriffen und 7 GB Daten. Was das heißt:
 |---|---|
 | Ein Foto (3 MB) hochladen | 3 Schreibzugriffe, rund 6 MB |
 | Ein Video (100 MB) hochladen | rund 30 Schreibzugriffe, 300 MB |
-| Eine Datei herunterladen | das Doppelte ihrer Größe |
+| Eine Datei ansehen oder herunterladen | das Doppelte ihrer Größe |
 
 Zusammen reicht das in 30 Tagen für rund 450 Fotos. Oder für rund 14 Videos mit 100 MB, die einmal
 hoch und einmal herunter wandern. Ist alles aufgebraucht, nennt Drive den Tag, an dem es
 weitergeht. Seine Dateien sieht man immer, und löschen geht auch dann noch.
 
-Kein Konto bekommt alles: Ein Drittel bleibt für die, die noch wenig gebraucht haben. Trotzdem kann
-jeder ein Konto anlegen. Sind alle dabei, die du kennst, setze `DRIVE_KONTEN` auf `0`. Dann gibt es
-keine neuen Konten mehr.
+Die 930 MB gelten für alle Konten zusammen. Ein einziges Konto kann sie füllen, dann bleibt für
+andere nichts. Bei den Zugriffen und Daten bleibt ein Drittel für die, die noch wenig gebraucht
+haben.
+
+Jeder kann ein Konto anlegen, auch Fremde. Sind alle dabei, die du kennst, setze `DRIVE_KONTEN` auf
+`0`. Dann gibt es keine neuen Konten mehr. Links gehen trotzdem weiter ohne Konto auf.
 
 ## Auf Vercel einrichten
 
@@ -82,13 +91,17 @@ keine neuen Konten mehr.
 | `DRIVE_SECRET` | Schlüssel für alle Dateien, mindestens 32 Zeichen. **Nie ändern**, sonst sind alle Dateien unlesbar. |
 | `CRON_SECRET` | Schützt das tägliche Aufräumen, mindestens 16 Zeichen. |
 | `DRIVE_KONTEN` | So viele Konten gibt es höchstens. Ohne Angabe: 50. `0`: keine neuen. |
-| `DRIVE_KONTO_MB` | Platz je Konto in MB. Ohne Angabe: 250. |
+| `DRIVE_KONTO_MB` | Platz je Konto in MB. Ohne Angabe: 1000. |
 | `DRIVE_SPEICHER_MB` | Größe des ganzen Speichers in MB. Ohne Angabe: 1000. |
 | `DRIVE_SCHREIBEN_MONAT` | Schreibzugriffe in 30 Tagen. Ohne Angabe: 1400. |
 | `DRIVE_LESEN_MONAT` | Lesezugriffe in 30 Tagen. Ohne Angabe: 7000. |
 | `DRIVE_DATEN_GB` | Daten in 30 Tagen, in GB. Ohne Angabe: 7. |
 
 Die ersten zwei sind Pflicht, der Rest nur, wenn du etwas ändern willst.
+
+Öffentlich ist nur die Hauptadresse des Projekts. An allen anderen Adressen, die Vercel dazu anlegt,
+verlangt Vercel selbst eine Anmeldung. Darum zeigen Links zu geteilten Dateien immer auf die
+Hauptadresse, egal über welche Adresse du Drive öffnest.
 
 Die Virenliste holt Vercel bei jeder neuen Fassung. Ist sie älter als drei Tage, holt ClamAV beim
 Start nach, was fehlt.

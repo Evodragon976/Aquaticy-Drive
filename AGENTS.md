@@ -18,11 +18,13 @@ Wer etwas in `clamav/` ändert, baut zusätzlich das Bild: `docker build -t clam
 ## Aufbau
 
 - `drive/app.py` Seite und API (WSGI, ohne Rahmenwerk). `drive/web/` die Oberfläche: `app.js` die
-  App, `teilen.js` die Seite hinter einem Link (`/t#…`), `gemeinsam.js` für beide.
+  App, `teilen.js` die Seite hinter einem Link (`/t#…`), `gemeinsam.js` für beide (auch Fenster und
+  die Karte zum Anmelden).
 - `konto.py` Konten und Anmeldung. `haushalt.py` das Verzeichnis aller Konten und die harten
-  Grenzen für Platz und Verbrauch. `gemeinsam.py` Meldungen und Bremsen.
+  Grenzen für Platz und Verbrauch. `gemeinsam.py` Meldungen, Bremsen und die öffentliche Adresse.
 - `ablage.py` Dateien eines Kontos: Ordner, Hochladen in Teilen von 4 MB, Aufräumen (Frist, 80 %).
-  `links.py` Teilen per Link.
+  `links.py` Teilen per Link: Ein Abruf zählt einmal und gibt zwei Karten aus, eine zum Ansehen und
+  eine zum Herunterladen. `arten.py` sagt, was der Browser zeigen darf.
 - `speicher.py` Vercel Blob oder ein Ordner am Rechner. `krypto.py` Verschlüsselung und Marken.
 - `aiguard.py` prüft Dateien mit eigenen Mustern und fragt `clamav.py`. Der Scanner selbst läuft
   als eigener Dienst (`clamav/`). Große Dateien holt er bei `pruefstoff.py` ab, weil Vercel je
@@ -43,6 +45,8 @@ Im Speicher: `konten` (alle Namen), `k/<konto>` (Verzeichnis eines Kontos), `d/<
   `tests/test_fremd.py`.
 - Favoriten löscht Drive nie von selbst. Nie Dateien eines Kontos löschen, um einem anderen Platz
   zu machen. Gefährliche Dateien kommen nie ins Verzeichnis.
+- Muss für eine neue Datei etwas weichen, dann erst nach der Zusage vom Haushalt und ganz oder gar
+  nicht: Ein abgelehnter Upload kostet nie eine alte Datei.
 - Antwortet ClamAV nicht, heißt das Ergebnis „offen“, nie „sauber“. Teilen lässt sich nur, was
   beide geprüft haben.
 - Der ClamAV-Dienst bekommt keine Geheimnisse. Vercel gibt jedem Dienst alle Variablen des
@@ -56,6 +60,10 @@ Im Speicher: `konten` (alle Namen), `k/<konto>` (Verzeichnis eines Kontos), `d/<
 - Dateien, Namen und Passwörter nie in Protokolle schreiben.
 - HTML und SVG aus Dateien nie anzeigen, nur herunterladen. In der Oberfläche Text nur mit
   `textContent`, kein Code und keine Stile in der Seite selbst (Content-Security-Policy).
+- Ohne Konto geht hinter einem Link nur Ansehen und Herunterladen. Text aus Dokumenten (Word, PDF …)
+  holt der Server dort nie heraus: Das kostet Rechenzeit, und die zählt der Haushalt nicht mit.
+- Adressen zum Weitergeben immer mit `gemeinsam.adresse()`. An allen anderen Adressen des Projekts
+  verlangt Vercel eine Anmeldung.
 - Standard und Max sind keine Sprachmodelle und sagen das.
 - Einfache Sprache mit „du“, kurze Sätze, kein „bitte“ in Knöpfen. Sichtbare Texte mit echten
   Umlauten, Kommentare und Bezeichner mit ae/oe/ue. Zeilen in Python höchstens 100 Zeichen.

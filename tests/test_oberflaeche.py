@@ -9,6 +9,8 @@ import io
 import os
 import re
 import threading
+import time
+import wave
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -17,7 +19,7 @@ from wsgiref.simple_server import make_server
 
 import pytest
 
-from tests.conftest import PASSWORT
+from tests.conftest import PASSWORT, Geraet
 
 sync_api = pytest.importorskip("playwright.sync_api")
 CHROMIUM = "/opt/pw-browsers/chromium"
@@ -88,6 +90,12 @@ class Seite:
         """Nichts ragt seitlich heraus."""
         assert self.s.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
+    def ende(self) -> None:
+        # Vielleicht ist noch eine Anfrage unterwegs, die ein Test umgeleitet hat.
+        self.s.unroute_all(behavior="ignoreErrors")
+        self.kontext.close()
+        assert self.fehler == []
+
 
 @pytest.fixture
 def geraete(browser: Any, adresse: str) -> Iterator[tuple[Seite, Seite]]:
@@ -97,8 +105,7 @@ def geraete(browser: Any, adresse: str) -> Iterator[tuple[Seite, Seite]]:
     handy.anmelden()
     yield tablet, handy
     for g in (tablet, handy):
-        g.kontext.close()
-        assert g.fehler == []
+        g.ende()
 
 
 def _bild() -> bytes:
@@ -223,6 +230,7 @@ def test_folders_stars_search_and_delete(geraete: tuple[Seite, Seite]) -> None:
     tablet.datei("eins.txt").wait_for()
     tablet.datei("eins.txt").locator(".stern").click()
     s.locator("#wege").get_by_text("Favoriten").click()
+    s.locator("#titel", has_text="Favoriten").wait_for()
     tablet.datei("eins.txt").wait_for()
     assert s.locator(".datei").count() == 1
 
@@ -249,6 +257,24 @@ def test_folders_stars_search_and_delete(geraete: tuple[Seite, Seite]) -> None:
     assert handy.s.locator("#app").is_visible()
 
 
+def test_the_upload_window_does_not_cover_the_buttons(geraete: tuple[Seite, Seite]) -> None:
+    """Auf dem Tablet lag es neun Sekunden lang ueber „Löschen“ und „Auswahl beenden“."""
+    frei = """() => [...document.querySelectorAll("#auswahl button")].map((k) => {
+      const r = k.getBoundingClientRect();
+      return k.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); })"""
+    for geraet in geraete:
+        geraet.hoch(("a.txt", "text/plain", b"abc"))
+        geraet.fertig("a.txt")
+        geraet.s.locator(".datei").first.wait_for()
+        geraet.s.locator("#auswaehlen").click()
+        geraet.s.locator(".datei .haupt").first.click()
+        for breite in (geraet.s.viewport_size["width"], 900):
+            geraet.s.set_viewport_size({"width": breite, "height": 844})
+            geraet.s.locator("#auswahl").wait_for()
+            assert geraet.s.locator("#laeuft").is_visible()
+            assert geraet.s.evaluate(frei) == [True] * 6, breite
+
+
 def _liste_faelschen(seite: Seite) -> dict[str, Any]:
     """Was hier hineinkommt, ersetzt den echten Teil der Liste."""
     anders: dict[str, Any] = {}
@@ -264,7 +290,8 @@ def test_the_notice_about_deleted_files_comes_once(geraete: tuple[Seite, Seite])
     """Stand schon eine Meldung da, kam der Hinweis nicht (oder erst irgendwann spaeter)."""
     s = geraete[0].s
     anders = _liste_faelschen(geraete[0])
-    anders["speicher"] = {"belegt": 195_000_000, "grenze": 250_000_000, "schwelle": 0.8}
+    anders["speicher"] = {"belegt": 780_000_000, "grenze": 1_000_000_000, "schwelle": 0.8,
+                          "frei": 1_000_000_000}
     s.reload()
     s.locator("#meldung", has_text="Dein Speicher ist zu 78 % voll").wait_for()
     anders["protokoll"] = [{"name": "alt.mp4", "wann": 1_800_000_000, "grund": "voll"}]
@@ -274,6 +301,36 @@ def test_the_notice_about_deleted_files_comes_once(geraete: tuple[Seite, Seite])
     geraete[0].datei("neu.txt").locator(".stern").click()
     s.locator('.datei .stern[aria-pressed="true"]').wait_for()
     assert s.locator("#meldung").is_hidden(), "einmal reicht"
+
+
+def test_a_warning_before_others_fill_the_storage(geraete: tuple[Seite, Seite]) -> None:
+    """Die eigenen 80 % sind weit weg. Trotzdem loescht Drive bald, denn alle teilen sich den
+    Speicher. Das soll niemanden ueberraschen."""
+    s = geraete[0].s
+    anders = _liste_faelschen(geraete[0])
+    voll = {"belegt": 300_000_000, "grenze": 1_000_000_000, "schwelle": 0.8, "frei": 420_000_000}
+    anders["speicher"] = voll
+    s.reload()
+    s.locator("#app").wait_for()
+    assert s.locator("#meldung").is_hidden(), "noch 120 MB: kein Grund zur Sorge"
+    anders["speicher"] = {**voll, "frei": 370_000_000}
+    s.reload()
+    s.locator("#meldung", has_text="Der gemeinsame Speicher aller Konten ist fast voll").wait_for()
+
+
+def test_making_room_is_told(geraete: tuple[Seite, Seite], monkeypatch: pytest.MonkeyPatch) -> None:
+    tablet = geraete[0]
+    monkeypatch.setattr("drive.haushalt.gesamt", lambda: 50_000_000)
+    Geraet().konto("Kim").json("POST", "/api/hochladen/start",
+                               {"name": "x.bin", "groesse": 38_000_000})
+    tablet.hoch(("alt.bin", "", b"x" * 5_000_000))
+    tablet.fertig("alt.bin")
+    tablet.hoch(("neu.bin", "", b"x" * 6_000_000))
+    tablet.s.locator("#laeuft li.gut", has_text="Platz gemacht: 1 Datei gelöscht").wait_for()
+    tablet.datei("alt.bin").wait_for(state="detached")
+    tablet.s.locator("#zu-einstellungen").click()
+    fenster = tablet.s.locator("#einstellungen")
+    assert "weil der gemeinsame Speicher voll war" in (fenster.text_content() or "")
 
 
 def test_a_folder_inside_itself_does_not_hang_the_page(geraete: tuple[Seite, Seite]) -> None:
@@ -353,6 +410,311 @@ def test_share_with_someone_without_an_account(geraete: tuple[Seite, Seite], bro
     g.locator("#titel", has_text="Das klappt nicht").wait_for()
     assert gast.fehler == []
     gast.kontext.close()
+
+
+# -- Ansehen und Anmelden hinter einem Link --------------------------------------------------------
+
+FILM = """async () => {
+  const c = document.createElement("canvas");
+  c.width = 64; c.height = 36;
+  const s = c.getContext("2d");
+  const r = new MediaRecorder(c.captureStream(25), { mimeType: "video/webm" });
+  const teile = [];
+  r.ondataavailable = (e) => teile.push(e.data);
+  r.start();
+  for (let i = 0; i < 20; i++) {
+    s.fillStyle = i % 2 ? "#0a5fc7" : "#41b8f5";
+    s.fillRect(0, 0, 64, 36);
+    await new Promise((f) => setTimeout(f, 40));
+  }
+  await new Promise((f) => { r.onstop = f; r.stop(); });
+  return [...new Uint8Array(await new Blob(teile).arrayBuffer())];
+}"""
+
+
+def _ton() -> bytes:
+    aus = io.BytesIO()
+    with wave.open(aus, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\x00\x10" * 8000)
+    return aus.getvalue()
+
+
+def _link(*dateien: tuple[str, bytes], name: str = "Jo", bild: str = "", **mehr: Any) -> str:
+    """Laedt ohne Umweg ueber die Oberflaeche hoch. Returns: das Ende der Adresse."""
+    jo = Geraet().konto(name)
+    ids = [jo.hoch(n, inhalt, bild=bild)["id"] for n, inhalt in dateien]
+    antwort = jo.json("POST", "/api/teilen",
+                      {"tat": "neu", "ids": ids, "tage": 7, "mal": 1, **mehr})
+    return "/t#" + str(antwort["marke"])
+
+
+@pytest.fixture
+def gast(browser: Any, adresse: str) -> Iterator[Any]:
+    """Oeffnet einen Link am Handy, ohne Konto. Jeder Fehler auf der Seite zaehlt."""
+    offen: list[Seite] = []
+
+    def oeffnen(link: str) -> Seite:
+        offen.append(Seite(browser, adresse + link, 390, 844))
+        offen[-1].anfragen = []  # type: ignore[attr-defined]
+        offen[-1].s.on("request", lambda r, g=offen[-1]: g.anfragen.append(r.url))
+        return offen[-1]
+    yield oeffnen
+    for g in offen:
+        g.ende()
+
+
+def _ansehen(g: Seite, name: str, was: str) -> Any:
+    g.s.locator(".datei", has_text=name).locator("button.haupt").click()
+    feld = g.s.locator(f"#blatt .schau {was}")
+    feld.wait_for()
+    return feld
+
+
+def test_look_at_everything_without_an_account(browser: Any, adresse: str, gast: Any,
+                                               tmp_path: Path) -> None:
+    from reportlab.pdfgen import canvas
+
+    werkstatt = Seite(browser, adresse + "/t", 390, 844)
+    film = bytes(werkstatt.s.evaluate(FILM))
+    werkstatt.kontext.close()
+    puffer = io.BytesIO()
+    blatt = canvas.Canvas(puffer)
+    blatt.drawString(72, 700, "Hallo")
+    blatt.save()
+    alles = [("Foto.png", _bild()), ("Film.webm", film), ("Ton.wav", _ton()),
+             ("Brief.pdf", puffer.getvalue()), ("Notiz.txt", "Grüße & <b>Küsse</b>".encode()),
+             ("Protokoll.docx", b"PK\x05\x06" + b"\0" * 18)]
+    link = _link(*alles)
+    g = gast(link)
+    s = g.s
+    s.locator("#titel", has_text="6 Dateien für dich").wait_for()
+    assert not [u for u in g.anfragen if "/holen" in u], "nur aufmachen zaehlt noch nicht"
+
+    foto = _ansehen(g, "Foto.png", "img")
+    assert foto.evaluate("b => b.decode().then(() => b.naturalWidth)") == 512
+    g.passt()
+    s.go_back()
+    s.locator("#blatt").wait_for(state="hidden")
+    assert s.locator("#titel").is_visible(), "Zurueck schliesst nur das Bild"
+    foto = _ansehen(g, "Foto.png", "img")
+    foto.evaluate("b => { b.gemerkt = true; }")
+    s.keyboard.press("Escape")
+    vorher = len(g.anfragen)
+    assert _ansehen(g, "Foto.png", "img").evaluate("b => b.gemerkt"), "dasselbe Bild"
+    assert len(g.anfragen) == vorher, "noch einmal ansehen laedt nichts neu"
+    with s.expect_download() as warten:
+        s.locator("#blatt").get_by_role("button", name="Herunterladen").click()
+    assert Path(warten.value.path()).read_bytes() == _bild(), "der Link gilt nur fuer ein Mal"
+    s.keyboard.press("Escape")
+
+    spielt = "async (v) => { v.muted = v.loop = true; await v.play(); while (!v.currentTime) " \
+             "await new Promise((f) => setTimeout(f, 20)); return true; }"
+    still = "async (v) => { for (let i = 0; i < 100 && !v.paused; i++) await new " \
+            "Promise((f) => setTimeout(f, 20)); return v.paused; }"
+    for name, art in (("Film.webm", "video"), ("Ton.wav", "audio")):
+        spieler = _ansehen(g, name, art).element_handle()
+        assert spieler.evaluate(spielt)
+        s.locator("#blatt").get_by_role("button", name="Schließen").click()
+        s.locator("#blatt").wait_for(state="hidden")
+        assert spieler.evaluate(still), "geschlossen heisst still"
+
+    pdf = _ansehen(g, "Brief.pdf", "a")
+    assert pdf.get_attribute("target") == "_blank" and "noopener" in pdf.get_attribute("rel")
+    kopf = s.evaluate("""async (weg) => { const a = await fetch(weg);
+      return [a.headers.get("content-type"), a.headers.get("content-disposition")]; }""",
+                      pdf.get_attribute("href"))
+    assert kopf[0] == "application/pdf" and kopf[1].startswith("inline")
+    s.keyboard.press("Escape")
+
+    text = _ansehen(g, "Notiz.txt", "pre")
+    assert text.text_content() == "Grüße & <b>Küsse</b>" and text.locator("b").count() == 0
+    s.keyboard.press("Escape")
+    assert s.locator(".datei", has_text="Protokoll").locator("button.haupt").count() == 0
+    s.locator("#alle").get_by_role("button", name="Alle herunterladen").wait_for()
+
+    # Fuenf Dateien angesehen, eine davon auch geladen: Das sind fuenf von sechs Abrufen.
+    jo = Geraet()
+    jo.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
+    assert jo.liste()["links"][0]["zahl"] == 5
+    zweiter = gast(link).s
+    zweiter.locator(".datei", has_text="Foto.png").wait_for()
+    with s.expect_download():
+        s.get_by_role("button", name="„Protokoll.docx“ herunterladen").click()
+    zweiter.locator(".datei", has_text="Foto.png").locator("button.haupt").click()
+    zweiter.locator("#fehler", has_text="aufgebraucht").wait_for()
+    assert zweiter.locator("#blatt").is_hidden()
+    zweiter.reload()
+    zweiter.locator("#titel", has_text="Dieser Link ist aufgebraucht").wait_for()
+
+
+def test_every_download_counts_but_a_double_tap_does_not(gast: Any) -> None:
+    link = _link(("a.txt", b"hallo"), ("b.txt", b"hallo"), mal=5)
+    s = gast(link).s
+    jo = Geraet()
+    jo.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
+
+    def zahl() -> int:
+        return int(jo.liste()["links"][0]["zahl"])
+    laden = s.get_by_role("button", name="„a.txt“ herunterladen")
+    with s.expect_download():
+        laden.dblclick()
+    s.wait_for_timeout(300)
+    assert zahl() <= 2
+    vorher = zahl()
+    with s.expect_download():
+        laden.click()
+    assert zahl() == vorher + 1, "jeder weitere Download zaehlt"
+
+
+def test_texts_in_every_alphabet(gast: Any) -> None:
+    lang = "x" * 299_999 + "ü" + "ende"  # Das ü liegt genau auf der Grenze.
+    g = gast(_link(("utf16.txt", "Grüße aus Łódź".encode("utf-16")),
+                   ("alt.txt", "Schöne Grüße".encode("cp1252")), ("lang.txt", lang.encode()),
+                   ("kaputt.txt", b"abc\0\1\2" * 9), ("leer.csv", b"a;b\r\n1;2\r\n")))
+    for name, soll in (("utf16.txt", "Grüße aus Łódź"), ("alt.txt", "Schöne Grüße"),
+                       ("lang.txt", "x" * 299_999), ("leer.csv", "a;b\r\n1;2\r\n")):
+        assert _ansehen(g, name, "pre").text_content() == soll, name
+        weiter = g.s.locator("#blatt", has_text="Das ist nur der Anfang").count()
+        assert weiter == (name == "lang.txt")
+        g.s.keyboard.press("Escape")
+    hinweis = _ansehen(g, "kaputt.txt", ".mitte-text")
+    assert "kein lesbarer Text" in hinweis.text_content()
+
+
+def test_what_the_browser_cannot_show(gast: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fotos vom iPhone (HEIC) kennt kaum ein Browser. Und manches Video ist einfach kaputt."""
+    import base64
+
+    from PIL import Image
+
+    puffer = io.BytesIO()
+    Image.new("RGB", (400, 300), "#41b8f5").save(puffer, "JPEG")
+    kleines = base64.b64encode(puffer.getvalue()).decode()
+    heic = b"\x00\x00\x00\x18ftypheic" + b"x" * 5000
+    g = gast(_link(("IMG_1.heic", heic), bild=kleines))
+    g.s.get_by_role("button", name="Vorschau ansehen").click()
+    bild = g.s.locator("#blatt .schau img")
+    assert bild.evaluate("b => b.decode().then(() => b.naturalWidth)") == 400
+    assert g.s.locator("#blatt", has_text="nur eine kleine Vorschau").count() == 1
+    assert not [u for u in g.anfragen if "/holen" in u], "die Vorschau kostet keinen Abruf"
+
+    film = b"\x00\x00\x00\x18ftypisom" + b"x" * 5000
+    kaputt = gast(_link(("Film.mp4", film), name="Kim"))
+    kaputt.s.get_by_role("button", name="Ansehen").click()
+    kaputt.s.locator("#blatt", has_text="Dein Browser kann diese Datei nicht zeigen").wait_for()
+    with kaputt.s.expect_download() as warten:
+        kaputt.s.locator("#blatt").get_by_role("button", name="Herunterladen").click()
+    assert Path(warten.value.path()).read_bytes() == film, "ohne einen zweiten Abruf"
+
+
+def test_after_very_many_jumps_it_simply_goes_on(gast: Any,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Die Adresse zum Ansehen hat ihre Menge. Ist sie aufgebraucht, holt die Seite eine neue."""
+    monkeypatch.setattr("drive.links.MAL", (2,))
+    g = gast(_link(("Ton.wav", _ton()), mal=2))
+    g.s.get_by_role("button", name="Anhören").click()
+    ton = g.s.locator("#blatt audio")
+    ton.wait_for()
+    am_ende = """async (v) => { const alt = v.src; v.muted = v.loop = true; await v.play();
+      while (v.currentTime < 0.2) await new Promise((f) => setTimeout(f, 20));
+      const stelle = v.currentTime; v.dispatchEvent(new Event("error"));
+      for (let i = 0; i < 100 && (v.src === alt || v.paused || v.readyState < 3); i++) await new
+        Promise((f) => setTimeout(f, 20));
+      return [v.src !== alt, !v.paused, v.currentTime >= stelle - 0.05, v.isConnected]; }"""
+    assert ton.evaluate(am_ende) == [True] * 4
+    ton.evaluate("(v) => v.dispatchEvent(new Event('error'))")  # jetzt sind beide Abrufe weg
+    g.s.locator("#blatt", has_text="Dein Browser kann diese Datei nicht zeigen").wait_for()
+
+
+def test_the_link_password_runs_out_while_watching(gast: Any,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    g = gast(_link(("a.txt", b"hallo"), ("b.txt", b"hallo"), passwort="Sesam 77"))
+    g.s.locator("#passwort").fill("Sesam 77")
+    g.s.get_by_role("button", name="Öffnen").click()
+    assert _ansehen(g, "a.txt", "pre").text_content() == "hallo"
+    g.s.keyboard.press("Escape")
+    jetzt = time.time()
+    monkeypatch.setattr("drive.krypto.time.time", lambda: jetzt + 3700)
+    g.s.locator(".datei", has_text="b.txt").locator("button.haupt").click()
+    g.s.locator("#titel", has_text="Mit Passwort geschützt").wait_for()
+    assert g.s.locator("#passwort").is_visible() and g.s.locator("#blatt").is_hidden()
+    g.s.get_by_role("button", name="Öffnen").click()
+    assert _ansehen(g, "b.txt", "pre").text_content() == "hallo"
+
+
+def test_a_second_link_in_the_same_tab(gast: Any) -> None:
+    """Die Dateien haben dort dieselben Nummern. Nichts vom ersten Link darf stehen bleiben."""
+    erster = _link(("a.txt", b"vom ersten Link"), passwort="Sesam 77")
+    zweiter = _link(("b.txt", b"vom zweiten Link"), name="Kim")
+    g = gast(erster)
+    g.s.locator("#passwort").fill("Sesam 77")
+    g.s.get_by_role("button", name="Öffnen").click()
+    g.s.get_by_role("button", name="Ansehen").click()
+    g.s.locator("#blatt pre", has_text="vom ersten Link").wait_for()
+    g.s.evaluate("(ende) => { location.hash = ende; }", zweiter.partition("#")[2])
+    g.s.locator(".datei", has_text="b.txt").wait_for()
+    assert g.s.locator("#blatt").is_hidden()
+    g.s.get_by_role("button", name="Ansehen").click()
+    g.s.locator("#blatt pre", has_text="vom zweiten Link").wait_for()
+
+
+def test_signing_in_behind_a_link_is_a_choice(gast: Any, adresse: str) -> None:
+    link = _link(("Foto.png", _bild()), mal=5)
+    g = gast(link)
+    s = g.s
+    s.locator("#titel", has_text="Eine Datei für dich").wait_for()
+    assert "brauchst du kein Konto" in (s.locator("#ohne-konto").text_content() or "")
+    assert s.locator("#tor").is_hidden() and s.locator("#mein").is_hidden()
+    s.get_by_role("button", name="Anmelden").click()
+    s.get_by_role("button", name="Ohne Konto weiter").click()
+    s.locator("#tor").wait_for(state="hidden")
+    _ansehen(g, "Foto.png", "img")
+    s.keyboard.press("Escape")
+
+    s.get_by_role("button", name="Konto anlegen").click()
+    fenster = s.locator("#tor")
+    fenster.locator("[name=name]").fill("Jo")
+    fenster.locator("[name=passwort]").fill(PASSWORT)
+    fenster.locator("#tor-knopf").click()
+    fenster.locator("#tor-fehler", has_text="gibt es schon").wait_for()
+    g.passt()
+    fenster.locator("[name=name]").fill("Kim")
+    fenster.locator("#tor-knopf").click()
+    fenster.wait_for(state="hidden")
+    assert s.locator(".datei", has_text="Foto.png").is_visible(), "die Dateien bleiben stehen"
+    assert s.locator("#ohne-konto").is_hidden() and s.locator("#anmelden").is_hidden()
+    s.get_by_role("link", name="Mein Drive").click()
+    s.locator("#app").wait_for()
+    s.locator("#leer").wait_for()  # Kims eigenes, leeres Drive
+    s.goto("about:blank")
+    s.goto(adresse + link)
+    s.locator("#mein").wait_for()
+    assert s.locator("#anmelden").is_hidden(), "beim naechsten Mal weiss die Seite es schon"
+
+
+def test_a_copied_link_has_the_public_address(geraete: tuple[Seite, Seite],
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "drive.example")
+    tablet = geraete[0]
+    tablet.hoch(("a.txt", "text/plain", b"abc"), ("b.bin", "", b"abc"))
+    tablet.fertig("b.bin")
+    tablet.fertig("a.txt")
+    frage = tablet.s.locator("#frage")
+    for name, text in (("b.bin", "kann die Datei herunterladen, auch ohne Konto."),
+                       ("a.txt", "kann die Datei ansehen und herunterladen, auch ohne Konto.")):
+        tablet.s.keyboard.press("Escape")
+        tablet.s.keyboard.press("Escape")
+        tablet.datei(name).locator(".haupt").click()
+        tablet.s.locator("#blatt").get_by_role("button", name="Link teilen").click()
+        assert text in (frage.text_content() or "")
+    frage.get_by_role("button", name="Link machen").click()
+    feld = frage.locator(".linkfeld input")
+    feld.wait_for()
+    assert feld.input_value().startswith("https://drive.example/t#")
 
 
 def test_a_broken_link_says_so(browser: Any, adresse: str) -> None:

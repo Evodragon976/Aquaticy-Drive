@@ -88,7 +88,7 @@ def umgebung(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 
     for name in ("VERCEL", "VERCEL_ENV", "BLOB_READ_WRITE_TOKEN", "BLOB_STORE_ID", "CLAMAV_URL",
                  "DRIVE_KONTEN", "DRIVE_KONTO_MB", "DRIVE_SCHREIBEN_MONAT", "DRIVE_LESEN_MONAT",
-                 "DRIVE_DATEN_GB"):
+                 "DRIVE_DATEN_GB", "VERCEL_PROJECT_PRODUCTION_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DRIVE_ORDNER", str(tmp_path / "speicher"))
     monkeypatch.setenv("DRIVE_SECRET", "t" * 48)
@@ -99,6 +99,8 @@ def umgebung(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(konto, "BREMSE_NEU", Bremse(5, 3600))
     monkeypatch.setattr(haushalt, "_OHNE_KONTO", Bremse(10, 3600))
     monkeypatch.setattr(links, "_BESUCH", Bremse(120, 600))
+    monkeypatch.setattr(links, "_KARTEN", Bremse(900, 600))
+    monkeypatch.setattr(links, "_BILDER", Bremse(300, 600))
     monkeypatch.setattr(links, "_RATEN", Bremse(8, 900))
     monkeypatch.setattr(links, "_RATEN_LINK", Bremse(60, 900))
     monkeypatch.setattr(clamav, "_wach_seit", -1e9)

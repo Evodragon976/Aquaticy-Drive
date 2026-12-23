@@ -67,25 +67,27 @@ export const zahlwort = (n, eins, viele) => (n === 1 ? eins : n.toLocaleString("
 export const dateienText = (n) => zahlwort(n, "1 Datei", "Dateien");
 export const tageBis = (ende) => Math.max(0, Math.ceil((ende - Date.now() / 1000) / 86400));
 
-/** Fragt den Server. Fehler kommen als Error mit einer Meldung zum Anzeigen und dem Status. */
-export async function rufen(pfad, koerper) {
+/** Fragt den Server. Fehler kommen als Error mit einer Meldung zum Anzeigen und dem Status.
+    `lies` holt den Inhalt aus der Antwort. */
+export async function anfragen(pfad, wahl, lies) {
   let antwort;
+  let ergebnis;
   try {
-    antwort = await fetch(pfad, koerper === undefined ? {} : {
-      method: "POST", headers: { "X-Drive": "1", "Content-Type": "application/json" },
-      body: JSON.stringify(koerper),
-    });
+    antwort = await fetch(pfad, wahl);
+    ergebnis = antwort.ok ? await lies(antwort) : await antwort.json().catch(() => ({}));
   } catch {
     throw new Error("Keine Verbindung. Prüf dein Internet und versuch es noch einmal.");
   }
-  const ergebnis = await antwort.json().catch(() => ({}));
-  if (!antwort.ok) {
-    const fehler = new Error(ergebnis.fehler || "Das hat nicht geklappt. Versuch es noch einmal.");
-    fehler.status = antwort.status;
-    throw fehler;
-  }
-  return ergebnis;
+  if (antwort.ok) return ergebnis;
+  const fehler = new Error(ergebnis.fehler || "Das hat nicht geklappt. Versuch es noch einmal.");
+  fehler.status = antwort.status;
+  throw fehler;
 }
+
+export const rufen = (pfad, koerper) => anfragen(pfad, koerper === undefined ? {} : {
+  method: "POST", headers: { "X-Drive": "1", "Content-Type": "application/json" },
+  body: JSON.stringify(koerper),
+}, (antwort) => antwort.json().catch(() => ({})));
 
 /** Startet einen Download, ohne die Seite zu verlassen. */
 export function ladenVon(adresse, name) {
@@ -93,4 +95,100 @@ export function ladenVon(adresse, name) {
   document.body.append(a);
   a.click();
   a.remove();
+}
+
+// -- Fenster --------------------------------------------------------------------------------------
+
+/** Rueckfragen und die Anmeldung. Sie stehen nicht im Verlauf des Browsers. */
+const klein = (fenster) => fenster.classList.contains("frage");
+
+/** Oeffnet ein Fenster. Zurueck am Handy schliesst es, statt die Seite zu verlassen. */
+export function oeffnen(fenster) {
+  if (fenster.open) return;
+  fenster.showModal();
+  if (!klein(fenster)) history.pushState({ fenster: fenster.id }, "");
+}
+
+export function fensterZu(fenster) {
+  if (!klein(fenster) && history.state?.fenster === fenster.id) history.back();
+  fenster.close();
+}
+
+/** Schliesst alles, was offen ist. */
+export function schliessen() {
+  const auf = [...document.querySelectorAll("dialog[open]")];
+  if (!auf.length) return;
+  if (!auf.every(klein) && history.state?.fenster) history.back();
+  for (const d of auf) d.close();
+}
+
+export const kopfzeile = (fenster, titel, ...mehr) => el("header", {},
+  el("h2", { class: "kurz", text: titel }), ...mehr,
+  rund("zu", "Schließen", () => fensterZu(fenster)));
+
+window.addEventListener("popstate", () => {
+  const soll = history.state?.fenster;
+  for (const d of document.querySelectorAll("dialog[open]")) if (d.id !== soll) d.close();
+});
+for (const fenster of document.querySelectorAll("dialog")) {
+  fenster.addEventListener("click", (e) => {
+    if (e.target !== fenster) return;
+    const r = fenster.getBoundingClientRect();
+    const drin = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top
+      && e.clientY <= r.bottom;
+    if (!drin) fensterZu(fenster);
+  });
+  fenster.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    fensterZu(fenster);
+  });
+}
+
+// -- Anmelden: dieselbe Karte in der App und auf der Seite fuer geteilte Dateien ------------------
+
+/** Stellt die Karte um. art: "anmelden" oder "neu" (Konto anlegen). */
+export function torStellen(art) {
+  const neu = art === "neu";
+  const karte = $("tor-form");
+  karte.dataset.art = art;
+  $("tor-titel").textContent = neu ? "Konto anlegen" : karte.dataset.titel;
+  $("tor-text").textContent = neu
+    ? "Kostenlos und ohne E-Mail-Adresse. Nur du siehst deine Dateien." : karte.dataset.text;
+  $("tor-knopf").textContent = neu ? "Konto anlegen" : "Anmelden";
+  $("tor-hinweis").hidden = !neu;
+  $("tor-frage").textContent = neu ? "Du hast schon ein Konto?" : "Noch kein Konto?";
+  $("tor-wechsel").textContent = neu ? "Anmelden" : "Konto anlegen";
+  $("tor-passwort").value = "";
+  $("tor-passwort").autocomplete = neu ? "new-password" : "current-password";
+  $("tor-fehler").textContent = "";
+}
+
+/** Verbindet die Knoepfe der Karte. `danach` laeuft, sobald man angemeldet ist. */
+export function torVerbinden(danach) {
+  const { name, passwort } = $("tor-form").elements;
+  $("tor-wechsel").addEventListener("click", () => {
+    torStellen($("tor-form").dataset.art === "neu" ? "anmelden" : "neu");
+    name.focus();
+  });
+  $("tor-zeigen").addEventListener("click", () => {
+    const sichtbar = passwort.type === "password";
+    passwort.type = sichtbar ? "text" : "password";
+    $("tor-zeigen").textContent = sichtbar ? "Verbergen" : "Anzeigen";
+    $("tor-zeigen").setAttribute("aria-pressed", String(sichtbar));
+  });
+  $("tor-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("tor-knopf").disabled = true;
+    $("tor-fehler").textContent = "";
+    try {
+      await rufen($("tor-form").dataset.art === "neu" ? "/api/registrieren" : "/api/anmelden",
+        { name: name.value, passwort: passwort.value });
+      passwort.value = "";
+      await danach();
+    } catch (fehler) {
+      $("tor-fehler").textContent = fehler.message;
+    } finally {
+      $("tor-knopf").disabled = false;
+    }
+  });
 }

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from drive import ablage, haushalt
+from drive import ablage, haushalt, links, speicher
 from drive.gemeinsam import Bremse
 from tests.conftest import PASSWORT, Geraet
 
@@ -55,6 +55,154 @@ def test_the_shared_storage_is_never_overbooked(
     assert fremd.status == 200
     konten = haushalt.laden()[0]["konten"].values()
     assert sum(k["platz"] for k in konten) <= 93 * MB
+
+
+@pytest.fixture
+def eng(fremd: Geraet, monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Alle Konten teilen sich 93 MB, 60 davon hat Kim. Returns: stellt die Uhr (Minuten ab
+    Mittag) -- sonst waeren alle Dateien gleich alt."""
+    monkeypatch.setattr(haushalt, "gesamt", lambda: 100 * MB)
+    mittag = (time.time() // TAG + 0.5) * TAG
+
+    def uhr(minute: float) -> None:
+        monkeypatch.setattr("drive.ablage.time.time", lambda: mittag + 60 * minute)
+    uhr(0)
+    fremd.json("POST", "/api/hochladen/start", {"name": "kim.bin", "groesse": 60 * MB})
+    assert fremd.status == 200
+    return uhr
+
+
+def _fuellen(geraet: Geraet, uhr: Callable[[float], None], *dateien: tuple[str, int]) -> list[str]:
+    ids = []
+    for minute, (name, mb) in enumerate(dateien):
+        uhr(minute)
+        ids.append(geraet.hoch(name, b"x" * mb * MB)["id"])
+        assert geraet.status == 200
+        if name.startswith("stern"):
+            geraet.json("POST", "/api/dateien", {"tat": "favorit", "ids": ids[-1:], "an": True})
+    uhr(len(dateien))
+    return ids
+
+
+def test_a_full_shared_storage_costs_only_the_own_oldest_files(
+        tablet: Geraet, fremd: Geraet, eng: Callable[[float], None]) -> None:
+    """Jedes Konto darf 1000 MB belegen, aber mehr gibt es auch fuer alle zusammen nicht. Bei 80 %
+    kaeme es dann nie an. Also machen vorher die eigenen aeltesten Dateien Platz."""
+    ids = _fuellen(tablet, eng, ("stern.bin", 5), ("alt.bin", 10), ("mittel.bin", 10))
+    start = tablet.json("POST", "/api/hochladen/start", {"name": "neu.bin", "groesse": 15 * MB})
+    assert start["geloescht"] == ["alt.bin"], "nur so viele wie noetig"
+    protokoll = tablet.liste()["protokoll"]
+    assert [(p["name"], p["grund"]) for p in protokoll] == [("alt.bin", "eng")]
+    assert not [p for p, _ in speicher.holen().auflisten("") if ids[1] in p], "wirklich geloescht"
+    for n in range(start["teile"]):
+        tablet.ruf("PUT", f"/api/hochladen/teil?n={n}", x_marke=start["marke"],
+                   roh=b"x" * min(ablage.TEIL, 15 * MB - n * ablage.TEIL))
+    ende = tablet.json("POST", "/api/hochladen/fertig", {"marke": start["marke"]})
+    assert tablet.status == 200 and ende["geloescht"] == []
+    assert _namen(tablet) == {"stern.bin", "mittel.bin", "neu.bin"}
+    konten = haushalt.laden()[0]["konten"]
+    assert konten[fremd.wer]["platz"] == 60 * MB
+    assert sum(k["platz"] for k in konten.values()) <= 93 * MB
+    assert tablet.liste()["speicher"]["frei"] == 33 * MB, "so viel haben die anderen uebrig"
+
+
+@pytest.mark.parametrize("grund", ["favoriten", "laeuft", "verbrauch"])
+def test_a_refused_upload_never_costs_a_file(
+        tablet: Geraet, eng: Callable[[float], None], monkeypatch: pytest.MonkeyPatch,
+        grund: str) -> None:
+    """Erst muss feststehen, dass die neue Datei wirklich kommen darf. Dann weicht die alte."""
+    _fuellen(tablet, eng, ("alt.bin", 8), ("stern.bin", 20 if grund == "favoriten" else 1))
+    if grund == "laeuft":
+        tablet.json("POST", "/api/hochladen/start", {"name": "x.bin", "groesse": 20 * MB})
+        assert tablet.status == 200
+    if grund == "verbrauch":
+        monkeypatch.setattr(haushalt, "grenzen", lambda reserve=False: [
+            9000, 9000, 9000 * MB if reserve else 90 * MB])
+    zugesagt = lambda: haushalt.laden()[0]["konten"][tablet.wer]["platz"]  # noqa: E731
+    vorher, platz = _namen(tablet), zugesagt()
+    antwort = tablet.json("POST", "/api/hochladen/start", {"name": "neu.bin", "groesse": 27 * MB})
+    assert tablet.status == 507
+    assert ("30 Tage" if grund == "verbrauch" else "gemeinsame Speicher") in antwort["fehler"]
+    assert _namen(tablet) == vorher and "alt.bin" in vorher
+    assert not tablet.liste()["protokoll"]
+    assert zugesagt() == platz, "abgelehnt heisst auch: Es bleibt Platz fuer andere"
+
+
+def test_trying_again_costs_no_more_files(
+        tablet: Geraet, eng: Callable[[float], None]) -> None:
+    """Am Handy reisst das Netz ab, und man tippt noch einmal. Der gescheiterte Versuch belegt
+    nichts -- er darf keine weiteren alten Dateien kosten."""
+    _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 10))
+    neue = {"name": "neu.bin", "groesse": 15 * MB}
+    assert tablet.json("POST", "/api/hochladen/start", neue)["geloescht"] == ["alt.bin"]
+    assert tablet.json("POST", "/api/hochladen/start", neue)["geloescht"] == []
+    for _ in range(3):  # Irgendwann heisst es warten. Aber es kostet nie noch eine Datei.
+        tablet.json("POST", "/api/hochladen/start", neue)
+        assert tablet.status == 507 and _namen(tablet) == {"mittel.bin"}
+
+
+def test_two_different_files_at_once_need_more_room(
+        tablet: Geraet, eng: Callable[[float], None]) -> None:
+    _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 10))
+    for name, weg in (("eins.bin", "alt.bin"), ("zwei.bin", "mittel.bin")):
+        start = tablet.json("POST", "/api/hochladen/start", {"name": name, "groesse": 15 * MB})
+        assert start["geloescht"] == [weg]
+
+
+def test_a_star_set_in_the_meantime_still_counts(
+        tablet: Geraet, eng: Callable[[float], None], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zwischen Pruefen und Loeschen markiert ein anderes Geraet die alte Datei."""
+    ids = _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 1))
+    echt = ablage._platz_schaffen
+
+    def dazwischen(wer: str, hoechstens: int) -> list[str]:
+        ablage.favorit(wer, ids[:1], True)
+        return echt(wer, hoechstens)
+    monkeypatch.setattr(ablage, "_platz_schaffen", dazwischen)
+    antwort = tablet.json("POST", "/api/hochladen/start", {"name": "neu.bin", "groesse": 30 * MB})
+    assert tablet.status == 507 and "gemeinsame Speicher" in antwort["fehler"]
+    assert _namen(tablet) == {"alt.bin", "mittel.bin"}, "ganz oder gar nicht"
+
+
+def _beginnen(geraet: Geraet, name: str, mb: int) -> str:
+    """Laedt alle Teile hoch, meldet die Datei aber noch nicht fertig."""
+    start = geraet.json("POST", "/api/hochladen/start", {"name": name, "groesse": mb * MB})
+    assert geraet.status == 200 and start["geloescht"] == []
+    for n in range(start["teile"]):
+        geraet.ruf("PUT", f"/api/hochladen/teil?n={n}", x_marke=start["marke"],
+                   roh=b"x" * min(ablage.TEIL, mb * MB - n * ablage.TEIL))
+    return str(start["marke"])
+
+
+def test_two_uploads_over_two_servers_both_arrive(
+        tablet: Geraet, eng: Callable[[float], None]) -> None:
+    """Kein Server weiss, was ueber den anderen laeuft. Am Ende passt nicht alles hinein."""
+    _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 1))
+    marken = []
+    for name in ("eins.bin", "zwei.bin"):
+        marken.append(_beginnen(tablet, name, 12))
+        ablage._OFFEN.clear()
+    enden = [tablet.json("POST", "/api/hochladen/fertig", {"marke": m}) for m in marken]
+    assert [e["geloescht"] for e in enden] == [[], ["alt.bin"]]
+    assert _namen(tablet) == {"mittel.bin", "eins.bin", "zwei.bin"}
+
+
+def test_an_upload_over_night_still_finds_room(
+        tablet: Geraet, fremd: Geraet, eng: Callable[[float], None]) -> None:
+    """Nachts gibt der Haushalt zurueck, was noch niemand belegt hat. Dann nimmt es Kim."""
+    _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 1))
+    eng(11.5 * 60)
+    marke = _beginnen(tablet, "neu.bin", 20)
+    eng(15.5 * 60)
+    _cron(tablet)
+    assert haushalt.laden()[0]["konten"][tablet.wer]["platz"] == 20 * MB
+    ablage._OFFEN.clear()  # Nach einer Stunde gilt kein Upload mehr als laufend.
+    fremd.json("POST", "/api/hochladen/start", {"name": "kim2.bin", "groesse": 70 * MB})
+    assert fremd.status == 200
+    ende = tablet.json("POST", "/api/hochladen/fertig", {"marke": marke})
+    assert tablet.status == 200 and ende["geloescht"] == ["alt.bin"]
+    assert _namen(tablet) == {"mittel.bin", "neu.bin"}
+    assert sum(k["platz"] for k in haushalt.laden()[0]["konten"].values()) <= 93 * MB
 
 
 def test_running_uploads_count_too(tablet: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,7 +253,8 @@ def knapp(monkeypatch: pytest.MonkeyPatch) -> tuple[int, int, int]:
     # Hier soll nur der Haushalt halten, nicht eine der Bremsen je Stunde.
     for name in ("_SCHREIBEN", "_LESEN", "_FREMD"):
         monkeypatch.setattr(ablage, name, Bremse(10**9, 3600))
-    monkeypatch.setattr("drive.links._BESUCH", Bremse(10**9, 3600))
+    for name in ("_BESUCH", "_KARTEN", "_BILDER"):
+        monkeypatch.setattr(links, name, Bremse(10**9, 3600))
     return 300, 1000, 200 * MB
 
 
@@ -168,6 +317,21 @@ def _link(g: Geraet) -> None:
     g.status = gast.status
 
 
+def _ansehen(g: Geraet) -> None:
+    """Ein Film hinter einem Link: erst der Anfang, dann das Ende, dann alles -- und ein Sprung."""
+    if not hasattr(g, "film"):
+        kennung = g.hoch("film.mp4", b"\x00\x00\x00\x18ftypisom" + GROSS)["id"]
+        g.film = g.json("POST", "/api/teilen", {  # type: ignore[attr-defined]
+            "tat": "neu", "ids": [kennung], "tage": 1, "mal": 100})["marke"]
+    gast = Geraet()
+    antwort = gast.json("POST", "/api/geteilt/holen",
+                        {"marke": g.film, "nr": 0})  # type: ignore[attr-defined]
+    for bereich in ("bytes=0-99", "bytes=4990000-", "bytes=100-", "bytes=4500000-"):
+        if gast.status in (200, 206):
+            gast.ruf("GET", antwort["ansehen"], range=bereich)
+    g.status = 200 if gast.status == 206 else gast.status
+
+
 def _umbenennen(g: Geraet) -> None:
     g.zahl = getattr(g, "zahl", 0) + 1  # type: ignore[attr-defined]
     g.json("POST", "/api/dateien", {"tat": "umbenennen", "id": _datei(g, b"abc", "a.txt"),
@@ -195,8 +359,8 @@ def _ueberall(g: Geraet) -> None:
 
 
 VERSUCHE: list[Callable[[Geraet], None]] = [
-    _abbrechen, _wiederholen, _herunterladen, _bereich, _karte, _link, _umbenennen, _hochladen,
-    _virus, _nachpruefen, _ueberall]
+    _abbrechen, _wiederholen, _herunterladen, _bereich, _karte, _link, _ansehen, _umbenennen,
+    _hochladen, _virus, _nachpruefen, _ueberall]
 
 
 @pytest.mark.parametrize("versuch", VERSUCHE)
@@ -353,6 +517,22 @@ def test_a_cancelled_download_gives_the_rest_back(tablet: Geraet) -> None:
     assert 4 * ablage.TEIL < verbraucht() - vorher < 7 * ablage.TEIL
 
 
+def test_a_jump_in_a_video_costs_two_parts_at_most(
+        tablet: Geraet, zugriffe: Counter[str]) -> None:
+    """Der Browser fragt nach allem ab hier und bricht beim naechsten Sprung wieder ab."""
+    laenge = 12 * ablage.TEIL
+    kennung = tablet.hoch("film.mp4", b"x" * laenge)["id"]
+    datei = ablage.datei_holen(tablet.wer, kennung)
+    zugriffe.clear()
+    for von in (8, 2, 5):
+        film = ablage.liefern(tablet.wer, kennung, datei, von * ablage.TEIL, laenge - 1,
+                              stueckweise=True)
+        next(film)
+        film.close()  # type: ignore[attr-defined]
+    # Dazu kommt, was das Buchen selbst liest: Verzeichnis und Haushalt.
+    assert zugriffe["lesen"] <= 3 * 2 + 2 and zugriffe["daten"] < 6.1 * ablage.TEIL
+
+
 def test_a_long_video_is_counted_to_the_last_byte(
         tablet: Geraet, zugriffe: Counter[str]) -> None:
     film = b"x" * (14 * ablage.TEIL + 5)
@@ -505,7 +685,9 @@ def test_what_everyday_steps_cost(tablet: Geraet, zugriffe: Counter[str]) -> Non
     weg = {}
     assert kosten(lambda: weg.update(gast.json(
         "POST", "/api/geteilt/holen", {"marke": link["marke"], "nr": 0}))) == (1, 0)
-    assert kosten(lambda: gast.ruf("GET", weg["weg"])) == (0, 1)
+    assert kosten(lambda: gast.ruf("GET", weg["ansehen"])) == (0, 1)
+    assert gast.status == 200
+    assert kosten(lambda: gast.ruf("GET", weg["weg"])) == (0, 0), "Vercel hat die Datei noch"
     assert gast.status == 200
 
 
@@ -575,11 +757,20 @@ def test_the_memory_for_parts_is_limited(tablet: Geraet, monkeypatch: pytest.Mon
         assert tablet.status == 200
 
 
-@pytest.mark.parametrize(("wert", "zahl"), [("", 250), ("500", 500), ("quatsch", 250), ("5", 20),
-                                            ("9999", 1000)])
-def test_the_limits_can_be_changed(monkeypatch: pytest.MonkeyPatch, wert: str, zahl: int) -> None:
+@pytest.mark.parametrize(("wert", "alle", "zahl"), [
+    ("", "", 1000), ("", "5000", 1000), ("", "600", 600), ("500", "", 500), ("quatsch", "", 1000),
+    ("5", "", 20), ("9999", "", 1000), ("9999", "20000", 9999)])
+def test_the_limits_can_be_changed(monkeypatch: pytest.MonkeyPatch, wert: str, alle: str,
+                                   zahl: int) -> None:
     monkeypatch.setenv("DRIVE_KONTO_MB", wert)
+    monkeypatch.setenv("DRIVE_SPEICHER_MB", alle)
     assert haushalt.je_konto() == zahl * MB
+
+
+def test_everyone_gets_1000_mb(tablet: Geraet, fremd: Geraet) -> None:
+    for geraet in (tablet, fremd):
+        assert geraet.liste()["speicher"] == {
+            "belegt": 0, "grenze": 1000 * MB, "schwelle": 0.8, "frei": 1000 * MB}
 
 
 def test_the_limits_stay_below_those_of_vercel(monkeypatch: pytest.MonkeyPatch) -> None:

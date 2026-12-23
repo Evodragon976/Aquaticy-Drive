@@ -8,6 +8,7 @@ eigene Herkunft -- eine fremde Seite kann so nichts ausloesen.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -25,7 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 from drive import __version__, ablage, assistent, konto, krypto, links, speicher
-from drive.gemeinsam import Fehler, Stand
+from drive.gemeinsam import Fehler, Stand, adresse
 from drive.haushalt import Aufgebraucht
 
 Umgebung = dict[str, Any]
@@ -156,7 +157,7 @@ def _statisch(anfrage: Anfrage) -> Antwort:
 # -- API ------------------------------------------------------------------------------------------
 
 def _status(anfrage: Anfrage) -> Antwort:
-    return _json({"version": __version__,
+    return _json({"version": __version__, "adresse": adresse(),
                   "angemeldet": konto.angemeldet(anfrage.keks) is not None})
 
 
@@ -202,7 +203,7 @@ def _liste(anfrage: Anfrage) -> Antwort:
     nr = ablage.nummer(anfrage.stand)
     if re.fullmatch(r"\d{1,12}", still) and nr <= int(still):
         return _json({"nr": nr})
-    return _json({**ablage.ansicht(anfrage.stand),
+    return _json({**ablage.ansicht(anfrage.stand), "adresse": adresse(),
                   "links": links.ansicht(anfrage.konto, anfrage.stand)})
 
 
@@ -363,8 +364,8 @@ def _datei(anfrage: Anfrage, kennung: str) -> Antwort:
     return _ausliefern(anfrage, anfrage.konto, kennung, datei, zeigen)
 
 
-def _ausliefern(anfrage: Anfrage, wer: str, kennung: str, datei: dict[str, Any],
-                zeigen: bool) -> Antwort:
+def _ausliefern(anfrage: Anfrage, wer: str, kennung: str, datei: dict[str, Any], zeigen: bool,
+                karte: Callable[[int], None] = lambda menge: None) -> Antwort:
     groesse = int(datei["groesse"])
     # Einen Bereich gibt es nur bei GET (RFC 9110, 14.2).
     bereich = _bereich(anfrage.kopf("range"), groesse) if anfrage.methode == "GET" else None
@@ -386,8 +387,15 @@ def _ausliefern(anfrage: Anfrage, wer: str, kennung: str, datei: dict[str, Any],
         kopf.append(("Content-Range", f"bytes {von}-{bis}/{groesse}"))
     if anfrage.methode == "HEAD":
         return Antwort(200, kopf)
-    return Antwort(206 if bereich else 200, kopf,
-                   ablage.liefern(wer, kennung, datei, von, bis, stueckweise=bool(bereich)))
+    return Antwort(206 if bereich else 200, kopf, _still_enden(ablage.liefern(
+        wer, kennung, datei, von, bis, stueckweise=bool(bereich), karte=karte)))
+
+
+def _still_enden(stuecke: Iterable[bytes]) -> Iterable[bytes]:
+    """Geht die Menge mitten in einem Video aus, laesst sich nichts mehr melden: Die Antwort laeuft
+    ja schon. Sie endet, das Geraet fragt nach dem Rest und bekommt dann den Grund."""
+    with contextlib.suppress(Fehler):
+        yield from stuecke
 
 
 def _vorschau(anfrage: Anfrage, kennung: str) -> Antwort:
@@ -410,26 +418,23 @@ def _geteilt(anfrage: Anfrage) -> Antwort:
 
 def _geteilt_holen(anfrage: Anfrage) -> Antwort:
     d = anfrage.json()
-    karte = links.holen(d.get("marke"), d.get("nr"), d.get("ausweis"), anfrage.ip)
-    return _json({"weg": "/api/geteilt/datei/" + karte})
+    laden, ansehen = links.holen(d.get("marke"), d.get("nr"), d.get("ausweis"), anfrage.ip)
+    return _json({"weg": "/api/geteilt/datei/" + laden,
+                  "ansehen": "/api/geteilt/ansehen/" + ansehen if ansehen else ""})
 
 
 def _geteilte_datei(anfrage: Anfrage, was: str, karte: str) -> Antwort:
+    zweck = "link" + was
     try:
+        wer, kennung, datei = links.einloesen(zweck, karte, anfrage.ip)
         if was == "bild":
-            return _bild(*links.einloesen("linkbild", karte, anfrage.ip))
-        wer, kennung, datei = links.einloesen("linkdatei", karte, anfrage.ip)
-        antwort = _ausliefern(anfrage, wer, kennung, datei, zeigen=False)
+            return _bild(wer, kennung, datei)
+        # Reiner Text hat keinen Typ zum Anzeigen. Den liest die Seite selbst ein.
+        zeigen = was == "ansehen" and datei["mime"] != "application/octet-stream"
+        return _ausliefern(anfrage, wer, kennung, datei, zeigen, lambda menge: links.geholt(
+            zweck, karte, menge, int(datei["groesse"])))
     except Aufgebraucht as exc:
         raise Fehler(links.PAUSE, 503) from exc
-    antwort.inhalt = _mitgezaehlt(antwort.inhalt, karte, int(datei["groesse"]))
-    return antwort
-
-
-def _mitgezaehlt(stuecke: Iterable[bytes], karte: str, groesse: int) -> Iterable[bytes]:
-    for stueck in stuecke:
-        links.geholt(karte, len(stueck), groesse)
-        yield stueck
 
 
 #: Alles, was ohne Anmeldung geht. ``tests/test_seite.py`` haelt diese Liste fest.
@@ -472,7 +477,8 @@ def _api(anfrage: Anfrage) -> Antwort:
     weg = (anfrage.methode, anfrage.pfad)
     if weg in OFFEN:
         return OFFEN[weg](anfrage)
-    geteilt = re.fullmatch(r"/api/geteilt/(datei|bild)/([\w.-]{20,1500})", anfrage.pfad, re.ASCII)
+    geteilt = re.fullmatch(r"/api/geteilt/(datei|ansehen|bild)/([\w.-]{20,1500})", anfrage.pfad,
+                           re.ASCII)
     if geteilt and anfrage.methode in ("GET", "HEAD"):
         return _geteilte_datei(anfrage, geteilt[1], geteilt[2])
     wie = "nebenbei" if "still" in anfrage.fragen else "frisch"

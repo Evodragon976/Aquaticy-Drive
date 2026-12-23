@@ -1,4 +1,5 @@
-"""Dateien per Link teilen: Wer den Link hat, bekommt genau diese Dateien -- und nicht mehr."""
+"""Dateien per Link teilen: Wer den Link hat, kann genau diese Dateien ansehen und herunterladen --
+und nicht mehr."""
 
 from __future__ import annotations
 
@@ -10,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from drive import ablage, haushalt, krypto, links
+from drive import ablage, gemeinsam, haushalt, krypto, links
+from drive.arten import ansehen_als
 from tests.conftest import Geraet
 
 
@@ -33,6 +35,13 @@ def _oeffnen(gast: Geraet, marke: str, **mehr: Any) -> dict[str, Any]:
 def _holen(gast: Geraet, marke: str, nr: Any = 0, **mehr: Any) -> str:
     return str(gast.json("POST", "/api/geteilt/holen",
                          {"marke": marke, "nr": nr, **mehr}).get("weg", ""))
+
+
+def _abruf(gast: Geraet, marke: str, nr: int = 0) -> tuple[str, str]:
+    """Returns: die Wege zum Herunterladen und zum Ansehen."""
+    antwort = gast.json("POST", "/api/geteilt/holen", {"marke": marke, "nr": nr})
+    assert gast.status == 200
+    return antwort["weg"], antwort["ansehen"]
 
 
 def test_a_friend_without_an_account_gets_the_file(tablet: Geraet, gast: Geraet) -> None:
@@ -85,6 +94,235 @@ def test_one_download_is_not_good_for_many(tablet: Geraet, gast: Geraet) -> None
     assert gast.ruf("GET", weg) == gast.ruf("GET", weg) == inhalt
     gast.json("GET", weg)
     assert gast.status == 410
+
+
+# -- Ansehen --------------------------------------------------------------------------------------
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 40
+MP4 = b"\x00\x00\x00\x18ftypisom" + b"x" * 40
+HTML = b"<!doctype html><script>alert(1)</script>"
+
+
+@pytest.mark.parametrize(("name", "inhalt", "wie", "typ"), [
+    ("foto.png", PNG, "bild", "image/png"), ("film.mp4", MP4, "video", "video/mp4"),
+    ("film.mov", MP4, "video", "video/mp4"), ("brief.pdf", b"%PDF-1.4 x", "pdf", "application/pdf"),
+    ("lied.mp3", b"ID3" + b"x" * 40, "audio", "audio/mpeg")])
+def test_a_browser_shows_pictures_films_music_and_pdf(
+        tablet: Geraet, gast: Geraet, name: str, inhalt: bytes, wie: str, typ: str) -> None:
+    marke = _teilen(tablet, tablet.hoch(name, inhalt)["id"])
+    assert _oeffnen(gast, marke)["dateien"][0]["ansehen"] == wie
+    laden, ansehen = _abruf(gast, marke)
+    assert gast.ruf("GET", ansehen) == inhalt and gast.kopf["content-type"] == typ
+    assert gast.kopf["content-disposition"].startswith("inline") and not gast.keks
+    assert gast.kopf["x-content-type-options"] == "nosniff"
+    assert ("sandbox" in gast.kopf.get("content-security-policy", "")) == (wie != "pdf")
+    assert gast.ruf("GET", ansehen, range="bytes=2-5") == inhalt[2:6] and gast.status == 206
+    # Herunterladen bleibt Herunterladen.
+    assert gast.ruf("GET", laden) == inhalt
+    assert gast.kopf["content-disposition"].startswith("attachment")
+    assert gast.kopf["content-type"] == "application/octet-stream"
+
+
+@pytest.mark.parametrize("name", ["notiz.txt", "LIES.MD", "tabelle.csv", "daten.json"])
+def test_text_is_never_sent_as_a_page(tablet: Geraet, gast: Geraet, name: str) -> None:
+    """Die Seite holt sich den Text und zeigt ihn Zeichen fuer Zeichen. Ruft jemand die Adresse
+    selbst auf, laedt der Browser die Datei herunter -- auch wenn HTML darin steht."""
+    marke = _teilen(tablet, tablet.hoch(name, HTML)["id"])
+    assert _oeffnen(gast, marke)["dateien"][0]["ansehen"] == "text"
+    assert gast.ruf("GET", _abruf(gast, marke)[1]) == HTML
+    assert gast.kopf["content-type"] == "application/octet-stream"
+    assert gast.kopf["content-disposition"].startswith("attachment")
+    assert "sandbox" in gast.kopf["content-security-policy"]
+
+
+@pytest.mark.parametrize(("name", "inhalt"), [
+    ("seite.html", b"<p>hallo</p>"), ("seite.htm", b"<p>hallo</p>"),
+    ("bild.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), ("archiv.xyz", b"abc"),
+    ("foto.heic", b"\x00\x00\x00\x18ftypheic" + b"x" * 40)])
+def test_everything_else_can_only_be_downloaded(tablet: Geraet, gast: Geraet, name: str,
+                                                inhalt: bytes) -> None:
+    marke = _teilen(tablet, tablet.hoch(name, inhalt)["id"])
+    assert _oeffnen(gast, marke)["dateien"][0]["ansehen"] == ""
+    laden, ansehen = _abruf(gast, marke)
+    assert not ansehen
+    # Auch mit der Karte zum Herunterladen fuehrt kein Weg an die Anzeige.
+    gast.json("GET", laden.replace("/datei/", "/ansehen/"))
+    assert gast.status == 404
+    assert gast.ruf("GET", laden + "?zeigen=1") == inhalt
+    assert gast.kopf["content-disposition"].startswith("attachment")
+    assert gast.kopf["content-type"] == "application/octet-stream"
+
+
+def test_a_page_disguised_as_a_picture_cannot_even_be_shared(tablet: Geraet) -> None:
+    kennung = tablet.hoch("foto.png", b"<p>hallo</p>")["id"]
+    assert "lässt sich nicht teilen" in _teilen(tablet, kennung)
+    tablet.ruf("GET", f"/api/datei/{kennung}?zeigen=1&trotzdem=1")
+    assert tablet.kopf["content-type"] == "application/octet-stream"
+    # Selbst wenn: Es zaehlt, was beim Hochladen im Inhalt stand, nicht der Name.
+    assert ansehen_als("foto.png", "application/octet-stream") == ""
+    assert ansehen_als("foto.png", "text/html") == ansehen_als("x.html", "text/html") == ""
+
+
+def test_a_whole_class_can_tap_at_the_same_second(
+        tablet: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Frueher bekamen alle dieselbe Adresse. Fuer den vierten war dann nichts mehr uebrig."""
+    marke = _teilen(tablet, tablet.hoch("foto.png", PNG)["id"], mal=20)
+    jetzt = time.time()
+    monkeypatch.setattr("drive.links.time.time", lambda: jetzt)
+    klasse = [Geraet() for _ in range(9)]
+    wege = [_abruf(kind, marke) for kind in klasse]
+    for kind, (laden, ansehen) in zip(klasse, wege, strict=True):
+        assert kind.ruf("GET", ansehen) == kind.ruf("GET", laden) == PNG
+
+
+def test_viewing_and_downloading_count_once(tablet: Geraet, gast: Geraet) -> None:
+    """Ein Video fragt nach vielen Stuecken. Der Download danach muss trotzdem ganz ankommen."""
+    film = MP4 + os.urandom(2 * ablage.TEIL)
+    marke = _teilen(tablet, tablet.hoch("film.mp4", film)["id"], mal=1)
+    laden, ansehen = _abruf(gast, marke)
+    ende = len(film) - 1
+    for von in (0, ende - 9, 48, 0, 5_000_000, 100, 7_000_000):
+        assert gast.ruf("GET", ansehen, range=f"bytes={von}-") == film[von:]
+    assert gast.ruf("GET", laden) == film
+    assert tablet.liste()["links"][0]["zahl"] == 1
+    gast.json("POST", "/api/geteilt/holen", {"marke": marke, "nr": 0})
+    assert gast.status == 410, "die naechste Person kommt zu spaet"
+
+
+def test_viewing_ends_too(tablet: Geraet, gast: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auch die Adresse zum Ansehen soll niemand von Hand zu Hand geben."""
+    marke = _teilen(tablet, tablet.hoch("foto.png", PNG)["id"])
+    for mehr, mal in ((links.ANSEHEN_MEHR, 8), (3 * len(PNG), 5)):  # kleine und grosse Dateien
+        monkeypatch.setattr(links, "ANSEHEN_MEHR", mehr)
+        laden, ansehen = _abruf(gast, marke)
+        for _ in range(mal):
+            assert gast.ruf("GET", ansehen) == PNG and gast.status == 200
+        gast.json("GET", ansehen)
+        assert gast.status == 410
+        assert gast.ruf("GET", laden) == PNG, "der Download hat seine eigene Menge"
+
+
+@pytest.mark.parametrize("wozu", [0, 1])
+def test_one_fetch_cannot_drain_the_month(tablet: Geraet, gast: Geraet, wozu: int,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wer immer nur nach einem Byte fragt, holt jedes Mal einen ganzen Teil aus dem Speicher. Mit
+    700 Anfragen waren so fast 3 GB weg -- fuer einen Link, der nur ein Mal gelten sollte."""
+    monkeypatch.setattr(ablage, "MAX_ZULETZT", 0)  # wie bei einem Film mit sehr vielen Teilen
+    monkeypatch.setattr(links, "ANSEHEN_MEHR", 0)
+    film = MP4 + b"x" * (3 * ablage.TEIL)
+    marke = _teilen(tablet, tablet.hoch("film.mp4", film)["id"], mal=1)
+    weg = _abruf(gast, marke)[wozu]
+    zahl = 0
+    while gast.status in (200, 206):
+        von = zahl % 3 * ablage.TEIL
+        gast.ruf("GET", weg, range=f"bytes={von}-{von}")
+        zahl += 1
+        assert zahl < 30, "das hoert nie auf"
+    assert gast.status == 410
+    assert zahl * ablage.TEIL <= 2 * 3 * len(film) + ablage.TEIL
+
+
+def test_a_film_ends_quietly_when_nothing_is_left(tablet: Geraet, gast: Geraet,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mitten in der Datei gibt es keine Meldung mehr. Die naechste Anfrage nennt den Grund."""
+    monkeypatch.setattr(links, "_hoechstmenge", lambda *_: 7 * ablage.TEIL)
+    film = MP4 + b"x" * (5 * ablage.TEIL)
+    ansehen = _abruf(gast, _teilen(tablet, tablet.hoch("film.mp4", film)["id"]))[1]
+    stueck = gast.ruf("GET", ansehen, range="bytes=0-")
+    assert gast.status == 206 and int(gast.kopf["content-length"]) == len(film)
+    assert ablage.TEIL <= len(stueck) < len(film) and film.startswith(stueck)
+    antwort = gast.json("GET", ansehen, range=f"bytes={len(stueck)}-")
+    assert gast.status == 410 and "aufgebraucht" in antwort["fehler"]
+
+
+def test_a_cancelled_download_can_start_again(tablet: Geraet, gast: Geraet) -> None:
+    """Was nicht mehr geflossen ist, bekommt die Karte zurueck."""
+    film = MP4 + b"x" * (9 * ablage.TEIL)
+    kennung = tablet.hoch("film.mp4", film)["id"]
+    weg = _abruf(gast, _teilen(tablet, kennung, mal=1))[0]
+    karte = weg.rpartition("/")[2]
+    datei = ablage.datei_holen(tablet.wer, kennung)
+    for _ in range(4):  # viermal der ganze Film waere zu viel
+        stuecke = ablage.liefern(tablet.wer, kennung, datei, 0, len(film) - 1, karte=lambda m: (
+            links.geholt("linkdatei", karte, m, len(film))))
+        next(stuecke)
+        stuecke.close()  # type: ignore[attr-defined]
+    assert gast.ruf("GET", weg) == film
+
+
+def test_preview_pictures_are_limited_too(tablet: Geraet, gast: Geraet) -> None:
+    marke = _teilen(tablet, tablet.hoch("foto.png", PNG, bild="/9j/" + "A" * 400)["id"])
+    weg = "/api/geteilt/bild/" + _oeffnen(gast, marke)["dateien"][0]["bild"]
+    for _ in range(300):
+        assert gast.ruf("GET", weg).startswith(b"\xff\xd8\xff")
+    gast.ruf("GET", weg)
+    assert gast.status == 429
+    assert _abruf(gast, marke), "das bremst nur die Bilder"
+
+
+def test_each_card_opens_only_its_own_door(tablet: Geraet, gast: Geraet) -> None:
+    marke = _teilen(tablet, tablet.hoch("foto.png", PNG, bild="/9j/" + "A" * 400)["id"])
+    bild = "/api/geteilt/bild/" + _oeffnen(gast, marke)["dateien"][0]["bild"]
+    laden, ansehen = _abruf(gast, marke)
+    for weg in (bild, laden, ansehen):
+        karte = weg.rpartition("/")[2]
+        for was in ("bild", "datei", "ansehen"):
+            gast.ruf("GET", f"/api/geteilt/{was}/{karte}")
+            assert gast.status == (200 if f"/{was}/" in weg else 404), (weg[:22], was)
+
+
+def test_cards_end_with_the_link(tablet: Geraet, gast: Geraet,
+                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kurz vor Schluss geholt, gilt eine Adresse nicht laenger als der Link selbst."""
+    marke = _teilen(tablet, tablet.hoch("foto.png", PNG)["id"], tage=1)
+    jetzt = time.time()
+    monkeypatch.setattr("drive.links.time.time", lambda: jetzt + 86_300)
+    wege = _abruf(gast, marke)
+    assert all(gast.ruf("GET", weg) == PNG for weg in wege)
+    monkeypatch.setattr("drive.links.time.time", lambda: jetzt + 86_500)
+    for weg in wege:
+        gast.json("GET", weg)
+        assert gast.status == 404
+
+
+def test_a_long_film_can_be_watched_to_the_end(tablet: Geraet, gast: Geraet,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    marke = _teilen(tablet, tablet.hoch("film.mp4", MP4)["id"])
+    laden, ansehen = _abruf(gast, marke)
+    jetzt = time.time()
+    monkeypatch.setattr("drive.links.time.time", lambda: jetzt + 2.5 * 3600)
+    assert gast.ruf("GET", ansehen, range="bytes=20-") == MP4[20:]
+    gast.json("GET", laden)
+    assert gast.status == 404, "die Adresse zum Herunterladen gilt kuerzer"
+
+
+def test_two_people_at_home_can_look_at_all_photos(tablet: Geraet) -> None:
+    """Beide haben dieselbe Adresse im Netz. Zwanzig Fotos ansehen und laden ist kein Angriff."""
+    bild = "/9j/" + "A" * 400
+    marke = _teilen(tablet, *(tablet.hoch(f"{n}.png", PNG, bild=bild)["id"] for n in range(20)))
+    for gast in (Geraet(), Geraet()):
+        for d in _oeffnen(gast, marke)["dateien"]:
+            for weg in ("/api/geteilt/bild/" + d["bild"], *_abruf(gast, marke, d["nr"])):
+                assert gast.ruf("GET", weg) and gast.status == 200
+
+
+def test_links_lead_to_the_public_address(tablet: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vercel verlangt an allen anderen Adressen eine eigene Anmeldung. Ein Link dorthin waere fuer
+    andere wertlos, egal ueber welche Adresse man Drive selbst geoeffnet hat."""
+    def adressen() -> set[str]:
+        return {tablet.liste()["adresse"], tablet.json("GET", "/api/status")["adresse"]}
+    assert adressen() == {""}, "am eigenen Rechner: die Adresse aus dem Browser"
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "drive.example")
+    assert adressen() == {""}
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    assert adressen() == {"https://drive.example"}
+    for unsinn in ("", "boese.example/x#", "a b", "x@y"):
+        monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", unsinn)
+        assert adressen() == {""}
+    # Eine Vorschau hat eigene Dateien. Ihre Links gehen nur dort auf.
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "drive.example")
+    assert gemeinsam.adresse() == ""
 
 
 def test_a_link_works_at_once_and_ends_at_once(

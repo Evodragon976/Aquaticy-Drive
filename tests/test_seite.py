@@ -38,14 +38,15 @@ def test_the_page_needs_no_inline_code(frisch: Geraet) -> None:
 @pytest.mark.parametrize(("html", "js"), [("index.html", "app.js"), ("teilen.html", "teilen.js")])
 def test_links_icons_and_ids_exist(html: str, js: str) -> None:
     seite = (WEB / html).read_text(encoding="utf-8")
-    code = (WEB / js).read_text(encoding="utf-8")
+    code = "".join((WEB / d).read_text(encoding="utf-8") for d in (js, "gemeinsam.js"))
     for ziel in re.findall(r'(?:href|src)="(/[^"]*)"', seite):
         assert ziel in SEITEN, ziel
     for ziel in re.findall(r'from "(/[^"]*)"', code):
         assert ziel in SEITEN, ziel
     symbole = set(re.findall(r'<symbol id="i-(\w+)"', seite))
     genutzt = set(re.findall(r'href="#i-(\w+)"', seite))
-    genutzt |= set(re.findall(r'(?:bild|rund|knopf)\("(\w+)"', code))
+    for erstes in re.findall(r"\b(?:bild|rund|knopf)\(([^,)]*)", code):
+        genutzt |= set(re.findall(r'"(\w+)"', erstes))
     assert genutzt <= symbole, genutzt - symbole
     kennungen = set(re.findall(r'\bid="([\w-]+)"', seite)) | {"frist-ok"}
     gesucht = set(re.findall(r'\$\("([\w-]+)"\)', code))

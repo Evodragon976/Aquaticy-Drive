@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -24,6 +25,19 @@ def wurzel() -> str:
     """Vorschau-Fassungen bei Vercel fassen die echten Dateien nie an."""
     umgebung = os.environ.get("VERCEL_ENV", "production")
     return "drive/" if umgebung == "production" else "drive-vorschau/"
+
+
+def adresse() -> str:
+    """Die Adresse, unter der alle Drive erreichen. Leer: die, die gerade im Browser steht.
+
+    Vercel gibt jeder Fassung noch weitere Adressen und verlangt dort eine Anmeldung bei Vercel.
+    Wer Drive ueber so eine Adresse oeffnet, soll trotzdem Links verschicken, die alle aufbekommen.
+    """
+    name = os.environ.get("VERCEL_PROJECT_PRODUCTION_URL", "").strip()
+    # In Vorschau-Fassungen steht die Variable auch. Deren Links kennt die echte Fassung nicht.
+    if os.environ.get("VERCEL_ENV") != "production" or not re.fullmatch(r"[a-z0-9.-]+", name):
+        return ""
+    return "https://" + name
 
 
 def zahl(name: str, vorgabe: int, kleinste: int, groesste: int) -> int:

@@ -194,6 +194,8 @@ input:focus { outline: 0; border-color: var(--blau); box-shadow: 0 0 0 3px var(-
   border: 4px dashed var(--blau); font-size: 1.4rem; font-weight: 650; color: var(--blau-text); pointer-events: none; }
 .laeuft { position: fixed; right: 20px; bottom: 20px; width: min(380px, calc(100vw - 24px)); z-index: 7; border-radius: var(--rund);
   background: var(--flaeche); border: 1px solid var(--linie); box-shadow: var(--schatten); overflow: hidden; }
+/* Beim Auswaehlen rueckt das Fenster hoch, sonst verdeckt es auf dem Tablet die Knoepfe der Leiste. */
+.waehlt .laeuft { bottom: calc(96px + env(safe-area-inset-bottom)); }
 .laeuft header { display: flex; align-items: center; padding: 6px 6px 6px 16px; border-bottom: 1px solid var(--linie); }
 .laeuft header h2 { flex: 1; }
 .laeuft ul { list-style: none; margin: 0; padding: 0; max-height: 264px; overflow-y: auto; }
@@ -334,11 +336,32 @@ th { background: var(--mulde); font-weight: 620; }
 .geteilt { background: radial-gradient(120% 60% at 50% 108%, var(--hauch), transparent 70%) var(--grund) fixed; }
 .teilseite { width: min(560px, 100%); margin: 0 auto; display: grid; gap: 16px;
   padding: calc(28px + env(safe-area-inset-top)) 16px 48px; min-height: 100dvh; align-content: start; }
-.teilseite .marke { padding: 0; margin-bottom: 28px; }
+.teilkopf { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 28px; }
+.teilseite .marke { padding: 0; }
 .teilseite .dateien.liste { margin: 0; border: 1px solid var(--linie); border-radius: var(--rund); }
-.teilseite .datei { padding-right: 6px; }
-.teilseite .datei:hover { background: none; }
-.teilseite #alle .knopf { width: 100%; }
+.teilseite .liste .datei { padding-right: 6px; }
+.teilseite .dateien.kacheln { grid-template-columns: minmax(0, 1fr); }
+.teilseite .kacheln .angaben { padding: 12px 16px 14px; }
+.teilseite .textknopf { min-height: 0; font-size: inherit; }
+.teilseite .datei:not(:has(button.haupt)):hover { background: none; }
+.teilseite .tun { color: var(--blau-text); font-weight: 600; }
+.teilseite #alle { display: grid; gap: 8px; }
 .teilseite #alle:empty { display: none; }
 .teilschloss { display: grid; gap: 14px; }
 .teilseite .wache { margin: 0; align-items: center; }
+#tor.frage .tor-karte { width: 100%; }
+
+/* Eine geteilte Datei ansehen: der ganze Bildschirm */
+.blatt.ganz { width: 100vw; background: var(--grund); }
+.blatt.ganz[open] { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); overflow: hidden; }
+.schau { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; min-height: 0; overflow: auto; padding: 16px; }
+.schau img, .schau video { display: block; max-width: 100%; max-height: 100%; border-radius: var(--klein); }
+.schau audio { width: min(560px, 100%); }
+.mitte-text { display: grid; justify-items: center; align-content: center; gap: 16px; max-height: 100%; min-height: 0; text-align: center; }
+.mitte-text img { min-height: 0; max-height: 70dvh; }
+.mitte-text > svg { width: 56px; height: 56px; stroke-width: 1.1; color: var(--blau-text); }
+.reintext { place-self: start center; width: min(80ch, 100%); display: grid; gap: 16px; }
+.reintext pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.blatt.ganz > footer { padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); display: grid; justify-items: center;
+  background: var(--flaeche); border-top: 1px solid var(--linie); }
+.blatt.ganz > footer .knopf { width: min(420px, 100%); }
