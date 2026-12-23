@@ -117,9 +117,15 @@ class Blob:
             return None
         if antwort.status_code != 200:
             raise SpeicherFehler(f"Der Speicher antwortet mit HTTP {antwort.status_code}.")
-        print(f"[Messen] {'frisch' if frisch else 'cdn'} {pfad.split('/')[1]} "
-              f"{antwort.headers.get('x-vercel-cache')} age={antwort.headers.get('age')} "
-              f"{len(antwort.content)}", flush=True)
+        if "/k/" in pfad:
+            ohne = self._client.get(f"https://{kennung}.private.blob.vercel-storage.com/{pfad}",
+                                    params={"cache": "0"} if frisch else None, headers={
+                                        "authorization": f"Bearer {token}",
+                                        "accept-encoding": "identity"})
+            print(f"[Etag] GET frisch={frisch} {len(antwort.content)} etag={antwort.headers.get('etag')} "
+                  f"enc={antwort.headers.get('content-encoding')} type={antwort.headers.get('content-type')} "
+                  f"{antwort.headers.get('x-vercel-cache')} | identity: etag={ohne.headers.get('etag')} "
+                  f"enc={ohne.headers.get('content-encoding')} {ohne.headers.get('x-vercel-cache')}", flush=True)
         return Gelesen(antwort.content, antwort.headers.get("etag", ""),
                        antwort.headers.get("x-vercel-cache") == "HIT")
 
@@ -135,6 +141,9 @@ class Blob:
             kopf["x-if-match"] = nur_wenn
         antwort = self._senden("PUT", f"{API_URL}/", params={"pathname": pfad}, content=daten,
                                headers=kopf)
+        if "/k/" in pfad:
+            print(f"[Etag] PUT {len(daten)} if-match={nur_wenn} -> {antwort.status_code} "
+                  f"{antwort.text[:300]!r}", flush=True)
         if antwort.status_code in (200, 201):
             try:
                 angaben = json.loads(antwort.content or b"{}")
