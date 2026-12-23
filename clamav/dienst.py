@@ -15,11 +15,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SOCKEL = os.environ.get("CLAMD_SOCKEL", "/tmp/clamd.sock")
 EINSTELLUNG = os.environ.get("CLAMD_CONF", "/dienst/clamd.conf")
 DATEN = os.environ.get("CLAMAV_DATEN", "/var/lib/clamav")
+#: Drive selbst, ueber die interne Verbindung von Vercel.
+DRIVE = os.environ.get("DRIVE_URL", "").rstrip("/")
 GROESSTE = 105 * 1000 * 1000
 STUECK = 256 * 1024
 #: So lange darf das Laden der Signaturen dauern (sonst rund 11 Sekunden).
@@ -134,6 +137,16 @@ class Dienst(BaseHTTPRequestHandler):
         else:
             self.antwort(200, {"stand": "bereit", "version": frage(b"VERSION")})
 
+    def _holen(self) -> None:
+        """Holt eine grosse Datei bei Drive ab (Vercel nimmt je Anfrage nur 4,5 MB an)."""
+        auftrag = json.loads(self.rfile.read(min(8192, int(self.headers["Content-Length"]))))
+        weg, laenge = str(auftrag["weg"]), int(auftrag["groesse"])
+        if not re.fullmatch(r"/api/pruefstoff/[\w.-]{20,2000}", weg) or not 0 < laenge <= GROESSTE:
+            self.antwort(400, {"stand": "fehler"})
+            return
+        with urllib.request.urlopen(DRIVE + weg, timeout=60) as quelle:
+            self.antwort(200, pruefen(quelle, laenge))
+
     def do_POST(self) -> None:
         self.close_connection = True
         try:
@@ -147,8 +160,11 @@ class Dienst(BaseHTTPRequestHandler):
             self.antwort(503, {"stand": "laedt"})
             return
         try:
-            self.antwort(200, pruefen(self.rfile, laenge))
-        except OSError as exc:
+            if self.headers.get("Content-Type") == "application/json":
+                self._holen()
+            else:
+                self.antwort(200, pruefen(self.rfile, laenge))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"[ClamAV] {type(exc).__name__}", file=sys.stderr, flush=True)
             self.antwort(502, {"stand": "fehler"})
 

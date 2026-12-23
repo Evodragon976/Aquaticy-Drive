@@ -343,7 +343,12 @@ def _probe(anfrage: Anfrage) -> Antwort:  # NUR VERSUCH
         aus["bereit"] = [r.status_code, r.text[:200], round(time.time() - t0, 1)]
         for mb in [float(x) for x in anfrage.fragen.get("mb", "1").split(",")]:
             t0 = time.time()
-            r = httpx.post(basis + "/pruefen", content=os.urandom(int(mb * 1e6)), timeout=120)
+            if mb > 4.4:
+                m = krypto.marke("probe", {"g": int(mb * 1e6)}, 300)
+                r = httpx.post(basis + "/pruefen", json={"weg": "/api/pruefstoff/" + m,
+                                                         "groesse": int(mb * 1e6)}, timeout=120)
+            else:
+                r = httpx.post(basis + "/pruefen", content=os.urandom(int(mb * 1e6)), timeout=120)
             aus[str(mb)] = [r.status_code, r.text[:200], round(time.time() - t0, 1)]
     except Exception as exc:
         aus["fehler"] = f"{type(exc).__name__}: {exc}"[:300]
@@ -383,6 +388,11 @@ def _api(anfrage: Anfrage) -> Antwort:
     if anfrage.methode not in ("GET", "HEAD"):
         _herkunft_pruefen(anfrage)
     weg = (anfrage.methode, anfrage.pfad)
+    if anfrage.pfad.startswith("/api/pruefstoff/"):  # NUR VERSUCH
+        g = int(krypto.marke_lesen("probe", anfrage.pfad.rsplit("/", 1)[1])["g"])
+        return Antwort(200, [("Content-Type", "application/octet-stream"),
+                             ("Content-Length", str(g))],
+                       (os.urandom(min(4_000_000, g - i)) for i in range(0, g, 4_000_000)))
     if weg in OFFEN:
         return OFFEN[weg](anfrage)
     if not konto.angemeldet(anfrage.stand, anfrage.keks):
