@@ -459,6 +459,29 @@ GESCHUETZT: dict[tuple[str, str], Callable[[Anfrage], Antwort]] = {
 }
 
 
+def _probe_vorschau(anfrage: Anfrage) -> Antwort:
+    """Nur im Wegwerf-Zweig: zeigt, was im Vorschau-Bereich liegt, und raeumt eigene Testkonten."""
+    from collections import Counter
+
+    from drive import haushalt
+    if ablage.wurzel() != "drive-vorschau/":
+        raise Fehler("Das gibt es hier nicht.", 404)
+    lager = speicher.holen()
+    alle = lager.auflisten("drive-vorschau/")
+    konten = haushalt.laden()[0]["konten"]
+    namen = [k["name"] for k in konten.values()]
+    weg = 0
+    if "weg" in anfrage.fragen and all(n.startswith("Probe") for n in namen) and all(
+            p.startswith("drive-vorschau/") for p, _ in alle):
+        lager.loeschen([p for p, _ in alle])
+        weg = len(alle)
+    return _json({"namen": namen, "anzahl": len(alle), "geloescht": weg,
+                  "arten": Counter(p.split("/")[1] for p, _ in alle)})
+
+
+OFFEN[("GET", "/api/probe-vorschau")] = _probe_vorschau
+
+
 def _herkunft_pruefen(anfrage: Anfrage) -> None:
     herkunft = anfrage.kopf("origin")
     if anfrage.kopf("x-drive") != "1" or (
