@@ -1,7 +1,7 @@
 // Haelt nur die Huelle der App bereit (Seite, Aussehen, Symbole). Dateien, Namen und alles unter
 // /api/ kommen nie in den Zwischenspeicher. Erst das Netz, dann der Vorrat.
 const VORRAT = "drive-__VERSION__";
-const HUELLE = ["/", "/farbe.js", "/app.js", "/app.css", "/manifest.webmanifest", "/logo.png", "/icon-192.png"];
+const HUELLE = ["/", "/farbe.js", "/gemeinsam.js", "/app.js", "/app.css", "/manifest.webmanifest", "/logo.png", "/icon-192.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VORRAT).then((c) => c.addAll(HUELLE)).then(() => self.skipWaiting()));

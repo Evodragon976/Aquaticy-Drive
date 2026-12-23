@@ -14,6 +14,7 @@ import re
 import time
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any
 
@@ -250,12 +251,81 @@ def _spalte(bezug: str) -> int:
     return zahl - 1
 
 
+#: Eingebaute Formate fuer Datum und Uhrzeit (ECMA-376, 18.8.30). Eigene stehen in styles.xml.
+_DATUMSFORMAT = {**dict.fromkeys((14, 15, 16, 17), "d.m.y"), 22: "d.m.y h:mm",
+                 **dict.fromkeys((18, 19, 20, 21, 45, 47), "h:mm:ss"), 46: "[h]:mm:ss",
+                 **dict.fromkeys((*range(27, 37), *range(50, 59)), "d.m.y"),
+                 9: "0%", 10: "0.00%"}
+
+
+def _formatart(code: str) -> str:
+    """Was ein Zahlenformat meint: "datum", "zeit", "beides", "dauer", "prozent" oder ""."""
+    erster = code.split(";")[0].lower()
+    dauer = re.search(r"\[(?:h+|m+|s+)\]", erster)
+    # Texte, Farben, Waehrungen und Bedingungen zaehlen nicht: "Red" enthaelt auch ein d.
+    klar = re.sub(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|am/pm|a/p', "", erster)
+    if dauer:
+        return "dauer"
+    zeit = bool(re.search(r"[hs]", klar))
+    datum = bool(re.search(r"[dy]", klar)) or ("m" in klar and not zeit)
+    if klar.strip() in ("general", "standard"):
+        return ""
+    if "%" in klar:
+        return "prozent"
+    return "beides" if datum and zeit else "datum" if datum else "zeit" if zeit else ""
+
+
+def _zellformate(archiv: zipfile.ZipFile) -> list[str]:
+    """Zu jeder Formatnummer einer Zelle (``s``), was die Zahl darin bedeutet."""
+    if "xl/styles.xml" not in archiv.namelist():
+        return []
+    codes = dict(_DATUMSFORMAT)
+    formate: list[str] = []
+    for teil in fromstring(_eintrag(archiv, "xl/styles.xml"), forbid_dtd=True):
+        if _tag(teil) == "numFmts":
+            for eigenes in teil:
+                nummer = str(eigenes.get("numFmtId") or "")
+                if nummer.isdigit():
+                    codes[int(nummer)] = str(eigenes.get("formatCode") or "")
+        elif _tag(teil) == "cellXfs":
+            for form in teil:
+                nummer = str(form.get("numFmtId") or "0")
+                formate.append(_formatart(codes.get(int(nummer), "") if nummer.isdigit() else ""))
+    return formate
+
+
+def _excelwert(roh: str, art: str, ab_1904: bool) -> str:
+    """Excel speichert ein Datum als Zahl der Tage seit 1900. Hier wird wieder ein Datum daraus."""
+    try:
+        zahl = float(roh)
+    except ValueError:
+        return roh
+    if art == "prozent":
+        return f"{zahl * 100:.2f}".rstrip("0").rstrip(".").replace(".", ",") + " %"
+    if not 0 <= zahl < 2_958_466:  # 31.12.9999
+        return roh
+    sekunden = round((zahl % 1) * 86_400)
+    if art == "dauer":
+        minuten = (int(zahl) * 86_400 + sekunden) // 60
+        return f"{minuten // 60}:{minuten % 60:02d}"
+    # Excel haelt 1900 fuer ein Schaltjahr: Bis zum 28.2.1900 zaehlt ein Tag weniger.
+    beginn = datetime(1904, 1, 1) if ab_1904 else datetime(1899, 12, 31 if zahl < 60 else 30)
+    wann = beginn + timedelta(days=int(zahl), seconds=sekunden)
+    uhr = wann.strftime("%H:%M:%S" if wann.second else "%H:%M")
+    if art == "zeit":
+        return uhr
+    tag = f"{wann.day:02d}.{wann.month:02d}.{wann.year}"
+    return f"{tag} {uhr}" if art != "datum" and sekunden else tag
+
+
 def _xlsx(archiv: zipfile.ZipFile) -> Dokument:
     texte: list[str] = []
     if "xl/sharedStrings.xml" in archiv.namelist():
         for si in fromstring(_eintrag(archiv, "xl/sharedStrings.xml"), forbid_dtd=True):
             texte.append("".join(t.text or "" for t in si.iter() if _tag(t) == "t"))
     mappe = fromstring(_eintrag(archiv, "xl/workbook.xml"), forbid_dtd=True)
+    formate = _zellformate(archiv)
+    ab_1904 = any(_tag(e) == "workbookPr" and e.get("date1904") in ("1", "true") for e in mappe)
     bezuege = {r.get("Id"): str(r.get("Target") or "") for r in
                fromstring(_eintrag(archiv, "xl/_rels/workbook.xml.rels"), forbid_dtd=True)}
     dok = Dokument("Excel-Tabelle")
@@ -280,6 +350,12 @@ def _xlsx(archiv: zipfile.ZipFile) -> Dokument:
                 roh = "".join(t.text or "" for t in zelle.iter() if _tag(t) in ("v", "t"))
                 if zelle.get("t") == "s" and roh.isdigit() and int(roh) < len(texte):
                     roh = texte[int(roh)]
+                elif zelle.get("t") in (None, "n") and str(zelle.get("s") or "").isdigit():
+                    stil = int(str(zelle.get("s")))
+                    if roh and stil < len(formate) and formate[stil]:
+                        roh = _excelwert(roh, formate[stil], ab_1904)
+                elif zelle.get("t") == "d":  # ein Datum nach ISO 8601, ganz ohne Zahl
+                    roh = re.sub(r"^(\d{4})-(\d\d)-(\d\d)(?:T00:00(?::00)?)?", r"\3.\2.\1", roh)
                 werte.append(" ".join(roh.split())[:300])
             if any(werte):
                 zeilen.append(werte)

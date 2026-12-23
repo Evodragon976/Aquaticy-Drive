@@ -1,8 +1,9 @@
 """Der Einstieg: Seite und API als WSGI-Anwendung (Vercel und am eigenen Rechner).
 
-Jede Anfrage unter ``/api/`` braucht die Anmeldung, ausser Status, Einrichten, Anmelden und dem
-taeglichen Aufraeumen (eigenes Geheimnis). Alles, was etwas aendert, braucht ausserdem den Kopf
-``X-Drive`` und die eigene Herkunft -- eine fremde Seite kann so nichts ausloesen.
+Jede Anfrage unter ``/api/`` braucht die Anmeldung -- bis auf die in ``OFFEN``: Konto anlegen,
+Anmelden, geteilte Links, Teile eines Uploads (unterschriebene Marke) und das taegliche Aufraeumen
+(eigenes Geheimnis). Alles, was etwas aendert, braucht ausserdem den Kopf ``X-Drive`` und die
+eigene Herkunft -- eine fremde Seite kann so nichts ausloesen.
 """
 
 from __future__ import annotations
@@ -20,8 +21,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from drive import __version__, ablage, assistent, konto, krypto, speicher
-from drive.ablage import Fehler
+from drive import __version__, ablage, assistent, konto, krypto, links, speicher
+from drive.gemeinsam import Fehler, Stand
 
 Umgebung = dict[str, Any]
 Start = Callable[..., Any]
@@ -29,7 +30,10 @@ Start = Callable[..., Any]
 WEB = Path(__file__).with_name("web")
 SEITEN = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/t": ("teilen.html", "text/html; charset=utf-8"),
+    "/teilen.js": ("teilen.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/gemeinsam.js": ("gemeinsam.js", "text/javascript; charset=utf-8"),
     "/farbe.js": ("farbe.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
@@ -61,13 +65,15 @@ class Anfrage:
         self.methode = str(env.get("REQUEST_METHOD", "GET")).upper()
         self.pfad = str(env.get("PATH_INFO") or "/")
         self.fragen = {k: v[0] for k, v in parse_qs(str(env.get("QUERY_STRING", ""))).items()}
-        self._stand: ablage.Stand | None = None
+        #: Wer angemeldet ist und dessen Verzeichnis -- setzt erst ``_api`` nach der Pruefung.
+        self.konto = ""
+        self.stand: Stand = {}
 
     def kopf(self, name: str) -> str:
         return str(self.env.get("HTTP_" + name.upper().replace("-", "_"), "") or "")
 
     @property
-    def wer(self) -> str:
+    def ip(self) -> str:
         """Die Adresse des Besuchers. ``x-real-ip`` setzt Vercel selbst."""
         if os.environ.get("VERCEL"):
             return self.kopf("x-real-ip") or "unbekannt"
@@ -80,12 +86,6 @@ class Anfrage:
         except CookieError:
             return ""
         return wert.value if wert else ""
-
-    @property
-    def stand(self) -> ablage.Stand:
-        if self._stand is None:
-            self._stand = ablage.laden()[0]
-        return self._stand
 
     def koerper(self, grenze: int) -> bytes:
         try:
@@ -131,7 +131,7 @@ def _keks(marke: str) -> tuple[str, str]:
 @lru_cache(maxsize=32)
 def _seite(datei: str) -> tuple[bytes, str]:
     roh = (WEB / datei).read_bytes()
-    if datei in ("index.html", "sw.js"):
+    if datei in ("index.html", "teilen.html", "sw.js"):
         roh = roh.replace(b"__VERSION__", __version__.encode("ascii"))
     return roh, '"' + hashlib.sha256(roh).hexdigest()[:20] + '"'
 
@@ -152,20 +152,19 @@ def _statisch(anfrage: Anfrage) -> Antwort:
 # -- API ------------------------------------------------------------------------------------------
 
 def _status(anfrage: Anfrage) -> Antwort:
-    da = bool(anfrage.stand["konto"])
-    return _json({"version": __version__, "konto": da,
-                  "angemeldet": konto.angemeldet(anfrage.stand, anfrage.keks)})
+    return _json({"version": __version__,
+                  "angemeldet": konto.angemeldet(anfrage.keks) is not None})
 
 
-def _einrichten(anfrage: Anfrage) -> Antwort:
+def _registrieren(anfrage: Anfrage) -> Antwort:
     d = anfrage.json()
-    marke = konto.einrichten(d.get("code"), d.get("name"), d.get("passwort"), anfrage.wer)
+    marke = konto.registrieren(d.get("name"), d.get("passwort"), anfrage.ip)
     return _json({"ok": True}, 200, _keks(marke))
 
 
 def _anmelden(anfrage: Anfrage) -> Antwort:
     d = anfrage.json()
-    marke = konto.anmelden(anfrage.stand, d.get("name"), d.get("passwort"), anfrage.wer)
+    marke = konto.anmelden(d.get("name"), d.get("passwort"), anfrage.ip)
     return _json({"ok": True}, 200, _keks(marke))
 
 
@@ -178,23 +177,30 @@ def _aufraeumen(anfrage: Anfrage) -> Antwort:
 
 def _abmelden(anfrage: Anfrage) -> Antwort:
     if anfrage.json().get("ueberall"):
-        konto.ueberall_abmelden()
+        konto.ueberall_abmelden(anfrage.konto)
     return _json({"ok": True}, 200, _keks(""))
 
 
 def _passwort(anfrage: Anfrage) -> Antwort:
     d = anfrage.json()
-    marke = konto.passwort_aendern(anfrage.stand, d.get("alt"), d.get("neu"), anfrage.wer)
+    marke = konto.passwort_aendern(anfrage.konto, d.get("alt"), d.get("neu"), anfrage.ip)
     return _json({"ok": True}, 200, _keks(marke))
 
 
+def _konto_loeschen(anfrage: Anfrage) -> Antwort:
+    konto.loeschen(anfrage.konto, anfrage.json().get("passwort"), anfrage.ip)
+    return _json({"ok": True}, 200, _keks(""))
+
+
 def _liste(anfrage: Anfrage) -> Antwort:
-    return _json(ablage.ansicht(anfrage.stand))
+    return _json({**ablage.ansicht(anfrage.stand),
+                  "links": links.ansicht(anfrage.konto, anfrage.stand)})
 
 
 def _start(anfrage: Anfrage) -> Antwort:
     d = anfrage.json()
-    return _json(ablage.hochladen_start(d.get("name"), d.get("groesse"), d.get("ordner")))
+    return _json(ablage.hochladen_start(anfrage.konto, d.get("name"), d.get("groesse"),
+                                        d.get("ordner")))
 
 
 def _teil(anfrage: Anfrage) -> Antwort:
@@ -207,56 +213,76 @@ def _teil(anfrage: Anfrage) -> Antwort:
 
 def _fertig(anfrage: Anfrage) -> Antwort:
     d = anfrage.json()
-    return _json(ablage.hochladen_fertig(str(d.get("marke") or ""), d.get("bild")))
+    return _json(ablage.hochladen_fertig(anfrage.konto, str(d.get("marke") or ""), d.get("bild")))
 
 
 def _abbruch(anfrage: Anfrage) -> Antwort:
-    ablage.hochladen_abbruch(str(anfrage.json().get("marke") or ""))
+    ablage.hochladen_abbruch(anfrage.konto, str(anfrage.json().get("marke") or ""))
     return _json({"ok": True})
 
 
 def _dateien(anfrage: Anfrage) -> Antwort:
-    d = anfrage.json()
+    d, wer = anfrage.json(), anfrage.konto
     tat, ids = d.get("tat"), d.get("ids")
     if tat == "loeschen":
-        return _json({"anzahl": ablage.loeschen(ids)})
+        return _json({"anzahl": ablage.loeschen(wer, ids)})
     if tat == "verschieben":
-        ablage.verschieben(ids, d.get("ordner"))
+        ablage.verschieben(wer, ids, d.get("ordner"))
     elif tat == "favorit":
-        ablage.favorit(ids, d.get("an") is True)
+        ablage.favorit(wer, ids, d.get("an") is True)
     elif tat == "umbenennen":
-        return _json({"name": ablage.umbenennen(d.get("id"), d.get("name"))})
+        return _json({"name": ablage.umbenennen(wer, d.get("id"), d.get("name"))})
     else:
         raise Fehler("Das kenne ich nicht.")
     return _json({"ok": True})
 
 
 def _ordner(anfrage: Anfrage) -> Antwort:
-    d = anfrage.json()
+    d, wer = anfrage.json(), anfrage.konto
     tat = d.get("tat")
     if tat == "neu":
-        return _json({"id": ablage.ordner_anlegen(d.get("name"), d.get("in"))})
+        return _json({"id": ablage.ordner_anlegen(wer, d.get("name"), d.get("in"))})
     if tat == "umbenennen":
-        ablage.ordner_umbenennen(d.get("id"), d.get("name"))
+        ablage.ordner_umbenennen(wer, d.get("id"), d.get("name"))
         return _json({"ok": True})
     if tat == "loeschen":
-        return _json({"anzahl": ablage.ordner_loeschen(d.get("id"))})
+        return _json({"anzahl": ablage.ordner_loeschen(wer, d.get("id"))})
     raise Fehler("Das kenne ich nicht.")
 
 
 def _frist(anfrage: Anfrage) -> Antwort:
-    ablage.frist_setzen(anfrage.json().get("tage"))
+    ablage.frist_setzen(anfrage.konto, anfrage.json().get("tage"))
     return _json({"ok": True})
+
+
+def _kennung(wert: Any) -> str:
+    kennung = str(wert or "")
+    if not _ID.fullmatch(kennung):
+        raise Fehler("Diese Datei gibt es nicht mehr.", 404)
+    return kennung
+
+
+def _pruefen(anfrage: Anfrage) -> Antwort:
+    return _json(ablage.nachpruefen(anfrage.konto, _kennung(anfrage.json().get("id"))))
+
+
+def _teilen(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    if d.get("tat") == "neu":
+        return _json({"marke": links.anlegen(anfrage.konto, d.get("ids"), d.get("tage"),
+                                             d.get("mal"), d.get("passwort"))})
+    if d.get("tat") == "loeschen":
+        links.loeschen(anfrage.konto, d.get("id"))
+        return _json({"ok": True})
+    raise Fehler("Das kenne ich nicht.")
 
 
 def _lesen(anfrage: Anfrage) -> Antwort:
     from drive import lesen
 
     d = anfrage.json()
-    kennung = str(d.get("id") or "")
-    if not _ID.fullmatch(kennung):
-        raise Fehler("Diese Datei gibt es nicht mehr.", 404)
-    datei = ablage.datei_holen(kennung)
+    kennung = _kennung(d.get("id"))
+    datei = ablage.datei_holen(anfrage.konto, kennung)
     daten = ablage.ganz(kennung, datei)
     try:
         dok = lesen.oeffnen(datei["name"], daten)
@@ -283,24 +309,28 @@ def _bereich(text: str, groesse: int) -> tuple[int, int] | None:
     treffer = re.fullmatch(r"bytes=(\d{0,15})-(\d{0,15})", text.strip())
     if not treffer or treffer.groups() == ("", ""):
         return None
-    if not treffer[1]:
-        return max(0, groesse - int(treffer[2])), groesse - 1
-    von = int(treffer[1])
-    bis = min(int(treffer[2]) if treffer[2] else groesse - 1, groesse - 1)
+    if treffer[1]:
+        von = int(treffer[1])
+        bis = min(int(treffer[2]) if treffer[2] else groesse - 1, groesse - 1)
+    else:  # die letzten n Byte -- "bytes=-0" sind keine
+        von, bis = max(0, groesse - int(treffer[2])), groesse - 1
     if von >= groesse or bis < von:
         raise Fehler("Diesen Bereich gibt es nicht.", 416)
     return von, bis
 
 
 def _datei(anfrage: Anfrage, kennung: str) -> Antwort:
-    datei = anfrage.stand["dateien"].get(kennung)
-    if not datei:
-        raise Fehler("Diese Datei gibt es nicht mehr.", 404)
-    zeigen = "zeigen" in anfrage.fragen and datei["mime"] != "application/octet-stream"
+    datei = ablage.datei_holen(anfrage.konto, kennung)
     if datei["schutz"]["stufe"] != "sauber" and "trotzdem" not in anfrage.fragen:
         raise Fehler("Ai-guard rät zur Vorsicht. Bestätige das Herunterladen in der App.", 409)
+    zeigen = "zeigen" in anfrage.fragen and datei["mime"] != "application/octet-stream"
+    return _ausliefern(anfrage, kennung, datei, zeigen)
+
+
+def _ausliefern(anfrage: Anfrage, kennung: str, datei: dict[str, Any], zeigen: bool) -> Antwort:
     groesse = int(datei["groesse"])
-    bereich = _bereich(anfrage.kopf("range"), groesse)
+    # Einen Bereich gibt es nur bei GET (RFC 9110, 14.2).
+    bereich = _bereich(anfrage.kopf("range"), groesse) if anfrage.methode == "GET" else None
     von, bis = bereich or (0, groesse - 1)
     einfach = re.sub(r"[^A-Za-z0-9._ -]", "_", datei["name"])
     kopf = [
@@ -323,7 +353,11 @@ def _datei(anfrage: Anfrage, kennung: str) -> Antwort:
 
 
 def _vorschau(anfrage: Anfrage, kennung: str) -> Antwort:
-    bild = ablage.vorschau(kennung)
+    return _bild(kennung, ablage.datei_holen(anfrage.konto, kennung))
+
+
+def _bild(kennung: str, datei: dict[str, Any]) -> Antwort:
+    bild = ablage.vorschau(kennung, datei)
     if not bild:
         raise Fehler("Dazu gibt es kein Bild.", 404)
     typ = "image/webp" if bild[:4] == b"RIFF" else "image/jpeg"
@@ -331,24 +365,48 @@ def _vorschau(anfrage: Anfrage, kennung: str) -> Antwort:
                          ("Cache-Control", "private, max-age=31536000, immutable")], [bild])
 
 
+def _geteilt(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    return _json(links.oeffnen(d.get("marke"), d.get("passwort"), d.get("ausweis"), anfrage.ip))
+
+
+def _geteilt_holen(anfrage: Anfrage) -> Antwort:
+    d = anfrage.json()
+    karte = links.holen(d.get("marke"), d.get("nr"), d.get("ausweis"), anfrage.ip)
+    return _json({"weg": "/api/geteilt/datei/" + karte})
+
+
+def _geteilte_datei(anfrage: Anfrage, was: str, karte: str) -> Antwort:
+    if was == "bild":
+        return _bild(*links.einloesen("linkbild", karte, anfrage.ip))
+    kennung, datei = links.einloesen("linkdatei", karte, anfrage.ip)
+    return _ausliefern(anfrage, kennung, datei, zeigen=False)
+
+
+#: Alles, was ohne Anmeldung geht. ``tests/test_seite.py`` haelt diese Liste fest.
 OFFEN: dict[tuple[str, str], Callable[[Anfrage], Antwort]] = {
     ("GET", "/api/status"): _status,
-    ("POST", "/api/einrichten"): _einrichten,
+    ("POST", "/api/registrieren"): _registrieren,
     ("POST", "/api/anmelden"): _anmelden,
     ("GET", "/api/aufraeumen"): _aufraeumen,
+    ("PUT", "/api/hochladen/teil"): _teil,
+    ("POST", "/api/geteilt"): _geteilt,
+    ("POST", "/api/geteilt/holen"): _geteilt_holen,
 }
 GESCHUETZT: dict[tuple[str, str], Callable[[Anfrage], Antwort]] = {
     ("GET", "/api/liste"): _liste,
     ("POST", "/api/abmelden"): _abmelden,
     ("POST", "/api/passwort"): _passwort,
+    ("POST", "/api/konto/loeschen"): _konto_loeschen,
     ("POST", "/api/hochladen/start"): _start,
-    ("PUT", "/api/hochladen/teil"): _teil,
     ("POST", "/api/hochladen/fertig"): _fertig,
     ("POST", "/api/hochladen/abbruch"): _abbruch,
     ("POST", "/api/dateien"): _dateien,
     ("POST", "/api/ordner"): _ordner,
     ("POST", "/api/frist"): _frist,
     ("POST", "/api/lesen"): _lesen,
+    ("POST", "/api/pruefen"): _pruefen,
+    ("POST", "/api/teilen"): _teilen,
 }
 
 
@@ -365,8 +423,13 @@ def _api(anfrage: Anfrage) -> Antwort:
     weg = (anfrage.methode, anfrage.pfad)
     if weg in OFFEN:
         return OFFEN[weg](anfrage)
-    if not konto.angemeldet(anfrage.stand, anfrage.keks):
+    geteilt = re.fullmatch(r"/api/geteilt/(datei|bild)/([\w.-]{20,1500})", anfrage.pfad, re.ASCII)
+    if geteilt and anfrage.methode in ("GET", "HEAD"):
+        return _geteilte_datei(anfrage, geteilt[1], geteilt[2])
+    gefunden = konto.angemeldet(anfrage.keks, frisch=weg == ("GET", "/api/liste"))
+    if gefunden is None:
         raise Fehler("Melde dich zuerst an.", 401)
+    anfrage.konto, anfrage.stand = gefunden
     if weg in GESCHUETZT:
         return GESCHUETZT[weg](anfrage)
     treffer = re.fullmatch(r"/api/(datei|vorschau)/([0-9a-f]{24})", anfrage.pfad)

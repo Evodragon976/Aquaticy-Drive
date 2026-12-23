@@ -17,7 +17,7 @@ from wsgiref.simple_server import make_server
 
 import pytest
 
-from tests.conftest import CODE, PASSWORT
+from tests.conftest import PASSWORT
 
 sync_api = pytest.importorskip("playwright.sync_api")
 CHROMIUM = "/opt/pw-browsers/chromium"
@@ -65,11 +65,11 @@ class Seite:
                   "Failed to load resource" not in m.text else None)
         self.s.goto(adresse)
 
-    def anmelden(self, einrichten: bool = False) -> None:
+    def anmelden(self, neu: bool = False, name: str = "Jo") -> None:
         self.s.locator("#tor-form").wait_for()
-        if einrichten:
-            self.s.locator("[name=code]").fill(CODE)
-        self.s.locator("[name=name]").fill("Jo")
+        if neu:
+            self.s.get_by_role("button", name="Konto anlegen").click()
+        self.s.locator("[name=name]").fill(name)
         self.s.locator("[name=passwort]").fill(PASSWORT)
         self.s.locator("#tor-knopf").click()
         self.s.locator("#app").wait_for()
@@ -92,7 +92,7 @@ class Seite:
 @pytest.fixture
 def geraete(browser: Any, adresse: str) -> Iterator[tuple[Seite, Seite]]:
     tablet = Seite(browser, adresse, 1024, 1366)
-    tablet.anmelden(einrichten=True)
+    tablet.anmelden(neu=True)
     handy = Seite(browser, adresse, 390, 844)
     handy.anmelden()
     yield tablet, handy
@@ -240,12 +240,134 @@ def test_settings_and_logout_everywhere(geraete: tuple[Seite, Seite]) -> None:
     tablet.s.locator("#tor").wait_for()
     handy.s.reload()
     handy.s.locator("#tor").wait_for()
-    assert not handy.s.locator("#feld-code").is_visible()
+    assert handy.s.locator("#tor-knopf").text_content() == "Anmelden"
+
+
+def test_share_with_someone_without_an_account(geraete: tuple[Seite, Seite], browser: Any,
+                                               adresse: str) -> None:
+    tablet, _ = geraete
+    inhalt = os.urandom(5_000_000)
+    tablet.hoch(("Film <b>.bin", "application/octet-stream", inhalt),
+                ("Foto.png", "image/png", _bild()))
+    tablet.fertig("Foto.png")
+    tablet.fertig("Film")
+    s = tablet.s
+    s.locator("#auswaehlen").click()
+    for name in ("Film", "Foto"):
+        tablet.datei(name).locator(".haupt").click()
+    s.locator("#auswahl").get_by_role("button", name="Link teilen").click()
+    s.locator("#frage").get_by_label("Wie oft").select_option("5")
+    s.locator("#frage").get_by_label("Passwort").fill("Sesam 77")
+    s.locator("#frage").get_by_role("button", name="Link machen").click()
+    link = s.locator("#frage .linkfeld input").input_value()
+    assert link.startswith(adresse + "/t#")
+    s.locator("#frage").get_by_role("button", name="Fertig").click()
+    assert s.locator(".linkmarke").count() == 2
+    s.locator("#wege").get_by_text("Geteilt").click()
+    s.locator("#titel", has_text="Geteilt").wait_for()
+    assert s.locator(".datei").count() == 2
+
+    gast = Seite(browser, link, 390, 844)
+    g = gast.s
+    g.locator("#passwort").fill("falsch")
+    g.get_by_role("button", name="Öffnen").click()
+    g.locator("#fehler", has_text="stimmt nicht").wait_for()
+    g.locator("#passwort").fill("Sesam 77")
+    g.get_by_role("button", name="Öffnen").click()
+    g.locator(".datei", has_text="Film").wait_for()
+    assert g.locator("#titel").text_content() == "2 Dateien für dich"
+    assert g.locator(".datei b b").count() == 0
+    assert g.locator(".bildchen img").evaluate("b => b.decode().then(() => b.naturalWidth)") > 0
+    gast.passt()
+    with g.expect_download() as warten:
+        g.locator(".datei", has_text="Film").get_by_role("button").click()
+    assert Path(warten.value.path()).read_bytes() == inhalt
+
+    # Der Link ist weg, sobald man ihn loescht.
+    tablet.datei("Film").locator(".haupt").click()
+    s.locator("#blatt .link").wait_for()
+    s.locator("#blatt").get_by_role("button", name="Link löschen").click()
+    s.locator("#frage").get_by_role("button", name="Link löschen").click()
+    s.locator("#blatt .link").wait_for(state="detached")
+    g.reload()
+    g.locator("#titel", has_text="Das klappt nicht").wait_for()
+    assert gast.fehler == []
+    gast.kontext.close()
+
+
+def test_a_broken_link_says_so(browser: Any, adresse: str) -> None:
+    for ende, text in (("/t", "Hier fehlt etwas"), ("/t#abc", "Das klappt nicht")):
+        gast = Seite(browser, adresse + ende, 390, 844)
+        gast.s.locator("#titel", has_text=text).wait_for()
+        assert gast.fehler == []
+        gast.kontext.close()
+
+
+def test_two_people_and_deleting_an_account(geraete: tuple[Seite, Seite], browser: Any,
+                                            adresse: str) -> None:
+    tablet, _ = geraete
+    tablet.hoch(("meins.txt", "text/plain", b"abc"))
+    tablet.fertig("meins.txt")
+    kim = Seite(browser, adresse, 390, 844)
+    kim.s.get_by_role("button", name="Konto anlegen").click()
+    kim.s.locator("[name=name]").fill("jo")
+    kim.s.locator("[name=passwort]").fill(PASSWORT)
+    kim.s.locator("#tor-knopf").click()
+    kim.s.locator("#tor-fehler", has_text="gibt es schon").wait_for()
+    kim.s.locator("[name=name]").fill("Kim")
+    kim.s.locator("#tor-knopf").click()
+    kim.s.locator("#leer").wait_for()
+    assert kim.s.locator(".datei").count() == 0
+    kim.s.locator("#zu-einstellungen").click()
+    kim.s.get_by_role("button", name="Konto löschen").click()
+    kim.s.locator("#frage input").fill("falsch")
+    kim.s.get_by_role("button", name="Alles löschen").click()
+    kim.s.locator("#frage .fehler", has_text="stimmt nicht").wait_for()
+    kim.s.locator("#frage input").fill(PASSWORT)
+    kim.s.get_by_role("button", name="Alles löschen").click()
+    kim.s.locator("#tor").wait_for()
+    assert tablet.datei("meins.txt").is_visible() and kim.fehler == []
+    kim.kontext.close()
+
+
+def test_deleting_a_folder_asks_and_then_does_it(geraete: tuple[Seite, Seite]) -> None:
+    """Die Rueckfrage verschwand sofort wieder: Das Schliessen davor raeumte sie weg."""
+    s = geraete[0].s
+    s.locator("#neuer-ordner").click()
+    s.locator("#frage input").fill("Alt")
+    s.locator("#frage [type=submit]").click()
+    s.locator(".ordnerkarte .rund").click()
+    s.locator("#frage").get_by_role("button", name="Löschen").click()
+    s.locator("#frage h2", has_text="Ordner „Alt“ löschen?").wait_for()
+    s.wait_for_timeout(200)
+    s.locator("#frage").get_by_role("button", name="Löschen").click()
+    s.locator(".ordnerkarte").wait_for(state="detached")
+
+
+def test_when_the_scanner_was_away(geraete: tuple[Seite, Seite],
+                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    from drive import clamav
+
+    tablet, _ = geraete
+    monkeypatch.setattr(clamav, "an", lambda: True)
+    monkeypatch.setattr(clamav, "pruefen", lambda *_: ("offen", "", ""))
+    tablet.hoch(("a.txt", "text/plain", b"abc"))
+    tablet.fertig("a.txt")
+    tablet.datei("a.txt").locator(".haupt").click()
+    blatt = tablet.s.locator("#blatt")
+    blatt.locator(".wache", has_text="ClamAV hat noch nicht geprüft").wait_for()
+    blatt.get_by_role("button", name="Link teilen").click()
+    tablet.s.locator("#frage", has_text="lässt sich nicht teilen").wait_for()
+    tablet.s.locator("#frage").get_by_role("button", name="Schließen").click()
+    monkeypatch.setattr(clamav, "pruefen", lambda *_: ("sauber", "", "2026-12-22"))
+    blatt.get_by_role("button", name="Jetzt prüfen").click()
+    blatt.locator(".wache", has_text="Ai-guard und ClamAV haben nichts gefunden").wait_for()
+    assert "22. Dezember 2026" in (blatt.locator(".wache").text_content() or "")
 
 
 def test_black_background_can_be_chosen(browser: Any, adresse: str) -> None:
     g = Seite(browser, adresse, 390, 844)
-    g.anmelden(einrichten=True)
+    g.anmelden(neu=True)
     grund = "getComputedStyle(document.body).backgroundColor"
     assert g.s.evaluate(grund) == "rgb(243, 247, 250)"
     g.s.locator("#zu-einstellungen").click()
@@ -273,7 +395,7 @@ def test_wrong_password_and_no_outside_requests(browser: Any, adresse: str) -> N
     fremd: list[str] = []
     g.s.on("request", lambda r: None if r.url.startswith((adresse, "blob:", "data:"))
            else fremd.append(r.url))
-    g.anmelden(einrichten=True)
+    g.anmelden(neu=True)
     g.hoch(("bild.png", "image/png", _bild()))
     g.fertig("bild.png")
     g.s.locator("#zu-einstellungen").click()

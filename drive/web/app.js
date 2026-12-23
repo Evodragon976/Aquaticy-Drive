@@ -1,8 +1,8 @@
-// Aquaticy Drive im Browser. Texte kommen nur als Text auf die Seite (nie als HTML), damit ein
-// Dateiname oder ein Dokument hier nichts ausfuehren kann.
+// Aquaticy Drive im Browser: Dateien, Hochladen, Zusammenfassen, Links und Einstellungen.
 
-const $ = (id) => document.getElementById(id);
-const SVG = "http://www.w3.org/2000/svg";
+import { $, SVG, bild, dateienText, el, groesse, knopf, ladenVon, merken, rufen, rund, tag, tageBis,
+  zahlwort } from "/gemeinsam.js";
+
 const ARTEN = [["bild", "Bilder"], ["video", "Videos"], ["dokument", "Dokumente"],
   ["audio", "Audio"], ["andere", "Andere"]];
 const FARBEN = { bild: "#41b8f5", video: "#0a5fc7", dokument: "#1c9a8a", audio: "#e09a00",
@@ -20,94 +20,16 @@ let zuletzt = 0;
 let beruehrt = Date.now();
 const antworten = new Map();
 
-// -- Kleine Helfer --------------------------------------------------------------------------------
-
-function merken(name, wert) {
-  try {
-    if (wert === undefined) return localStorage.getItem("drive-" + name);
-    localStorage.setItem("drive-" + name, wert);
-  } catch { /* privates Fenster: dann ohne Merken */ }
-  return null;
-}
-
-function el(name, eigenschaften = {}, ...kinder) {
-  const knoten = document.createElement(name);
-  for (const [k, w] of Object.entries(eigenschaften)) {
-    if (w === undefined || w === null || w === false) continue;
-    if (k === "text") knoten.textContent = w;
-    else if (k === "class") knoten.className = w;
-    else if (k.startsWith("on")) knoten.addEventListener(k.slice(2), w);
-    else if (k in knoten && typeof w !== "string") knoten[k] = w;
-    else knoten.setAttribute(k, w === true ? "" : w);
-  }
-  knoten.append(...kinder.flat().filter((k) => k !== null && k !== undefined && k !== false));
-  return knoten;
-}
-
-function bild(name) {
-  const svg = document.createElementNS(SVG, "svg");
-  const nutzen = document.createElementNS(SVG, "use");
-  nutzen.setAttribute("href", "#i-" + name);
-  svg.setAttribute("aria-hidden", "true");
-  svg.append(nutzen);
-  return svg;
-}
-
-const knopf = (symbol, text, tun, klasse = "") =>
-  el("button", { type: "button", class: "knopf " + klasse, onclick: tun },
-    symbol && bild(symbol), text);
-const rund = (symbol, text, tun) =>
-  el("button", { type: "button", class: "rund", "aria-label": text, title: text, onclick: tun },
-    bild(symbol));
-
-function groesse(n) {
-  if (n < 1000) return n + " Byte";
-  if (n < 1e6) {
-    return (n / 1e3).toLocaleString("de", { maximumFractionDigits: n < 1e4 ? 1 : 0 }) + " KB";
-  }
-  if (n < 1e9) return (n / 1e6).toLocaleString("de", { maximumFractionDigits: n < 1e7 ? 1 : 0 })
-    + " MB";
-  return (n / 1e9).toLocaleString("de", { maximumFractionDigits: 2 }) + " GB";
-}
-
-function tag(zeit) {
-  const d = new Date(zeit * 1000);
-  const heute = new Date();
-  const mitternacht = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate());
-  const vor = Math.round((mitternacht(heute) - mitternacht(d)) / 864e5);
-  if (vor === 0) return "heute, " + d.toLocaleTimeString("de", { hour: "2-digit", minute: "2-digit" });
-  if (vor === 1) return "gestern";
-  const jahr = d.getFullYear() === heute.getFullYear() ? undefined : "numeric";
-  return d.toLocaleDateString("de", { day: "numeric", month: "short", year: jahr });
-}
-
-const zahlwort = (n, eins, viele) => (n === 1 ? eins : n.toLocaleString("de") + " " + viele);
-const dateienText = (n) => zahlwort(n, "1 Datei", "Dateien");
-const tageBis = (ende) => Math.max(0, Math.ceil((ende - Date.now() / 1000) / 86400));
-
 class Abgemeldet extends Error {}
 
 async function api(pfad, koerper) {
-  let antwort;
   try {
-    antwort = await fetch(pfad, koerper === undefined ? {} : {
-      method: "POST", headers: { "X-Drive": "1", "Content-Type": "application/json" },
-      body: JSON.stringify(koerper),
-    });
-  } catch {
-    throw new Error("Keine Verbindung. Prüf dein Internet und versuch es noch einmal.");
-  }
-  const ergebnis = await antwort.json().catch(() => ({}));
-  if (antwort.status === 401 && daten) {
-    torZeigen(true);
+    return await rufen(pfad, koerper);
+  } catch (fehler) {
+    if (fehler.status !== 401 || !daten) throw fehler;
+    torZeigen("anmelden");
     throw new Abgemeldet("Melde dich noch einmal an.");
   }
-  if (!antwort.ok) {
-    const fehler = new Error(ergebnis.fehler || "Das hat nicht geklappt. Versuch es noch einmal.");
-    fehler.status = antwort.status;
-    throw fehler;
-  }
-  return ergebnis;
 }
 
 let meldungsUhr = 0;
@@ -140,34 +62,50 @@ async function machen(tun) {
 
 // -- Anmelden -------------------------------------------------------------------------------------
 
-function torZeigen(konto) {
+/** Zeigt die Anmeldung. art: "anmelden" oder "neu" (Konto anlegen). */
+function torZeigen(art) {
   daten = null;
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   $("app").hidden = true;
   $("tor").hidden = false;
-  $("feld-code").hidden = konto;
-  $("tor-form").dataset.konto = konto ? "ja" : "";
-  $("tor-titel").textContent = konto ? "Aquaticy Drive" : "Drive einrichten";
-  $("tor-text").textContent = konto ? "Melde dich an. Dann siehst du deine Dateien."
-    : "Lege dein Konto an. Damit meldest du dich auf allen Geräten an.";
-  $("tor-knopf").textContent = konto ? "Anmelden" : "Konto anlegen";
+  const neu = art === "neu";
+  $("tor-form").dataset.art = art;
+  $("tor-titel").textContent = neu ? "Konto anlegen" : "Aquaticy Drive";
+  $("tor-text").textContent = neu
+    ? "Kostenlos und ohne E-Mail-Adresse. Nur du siehst deine Dateien."
+    : "Melde dich an. Dann siehst du deine Dateien auf jedem Gerät.";
+  $("tor-knopf").textContent = neu ? "Konto anlegen" : "Anmelden";
+  $("tor-hinweis").hidden = !neu;
+  $("tor-frage").textContent = neu ? "Du hast schon ein Konto?" : "Noch kein Konto?";
+  $("tor-wechsel").textContent = neu ? "Anmelden" : "Konto anlegen";
   const passwort = $("tor-form").elements.passwort;
   passwort.value = "";
-  passwort.autocomplete = konto ? "current-password" : "new-password";
+  passwort.autocomplete = neu ? "new-password" : "current-password";
   $("tor-fehler").textContent = "";
 }
+
+$("tor-wechsel").addEventListener("click", () => {
+  torZeigen($("tor-form").dataset.art === "neu" ? "anmelden" : "neu");
+  $("tor-form").elements.name.focus();
+});
+$("tor-zeigen").addEventListener("click", () => {
+  const feld = $("tor-form").elements.passwort;
+  const sichtbar = feld.type === "password";
+  feld.type = sichtbar ? "text" : "password";
+  $("tor-zeigen").textContent = sichtbar ? "Verbergen" : "Anzeigen";
+  $("tor-zeigen").setAttribute("aria-pressed", String(sichtbar));
+});
 
 $("tor-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const felder = $("tor-form").elements;
-  const konto = $("tor-form").dataset.konto === "ja";
+  const neu = $("tor-form").dataset.art === "neu";
   $("tor-knopf").disabled = true;
   $("tor-fehler").textContent = "";
   try {
-    await api(konto ? "/api/anmelden" : "/api/einrichten",
-      { code: felder.code.value.trim(), name: felder.name.value, passwort: felder.passwort.value });
+    await api(neu ? "/api/registrieren" : "/api/anmelden",
+      { name: felder.name.value, passwort: felder.passwort.value });
     felder.passwort.value = "";
-    felder.code.value = "";
     await laden();
   } catch (fehler) {
     $("tor-fehler").textContent = fehler.message;
@@ -190,10 +128,12 @@ async function laden() {
 
 const datei = (id) => daten?.dateien.find((d) => d.id === id);
 const ordnerVon = (id) => daten?.ordner.find((o) => o.id === id);
+const linksVon = (id) => daten?.links.filter((l) => l.dateien.includes(id)) ?? [];
 
 function weg() {
   const [art, wert = ""] = location.hash.slice(1).split("/");
   if (art === "favoriten") return { art, titel: "Favoriten" };
+  if (art === "geteilt") return { art, titel: "Geteilt" };
   const bekannt = art === "art" && ARTEN.find(([k]) => k === wert);
   if (bekannt) return { art, wert, titel: bekannt[1] };
   if (art === "ordner" && ordnerVon(wert)) return { art, wert, titel: ordnerVon(wert).name };
@@ -209,6 +149,7 @@ function sichtbare() {
   const liste = daten.dateien.filter((d) => {
     if (suche) return d.name.toLocaleLowerCase("de").includes(suche);
     if (w.art === "favoriten") return d.fav;
+    if (w.art === "geteilt") return linksVon(d.id).length > 0;
     if (w.art === "art") return d.art === w.wert;
     return d.ordner === w.wert;
   });
@@ -242,11 +183,13 @@ function zeigen() {
   $("sortieren").value = sortierung;
   $("auswaehlen").setAttribute("aria-pressed", String(waehlt));
   $("auswaehlen").hidden = !liste.length && !waehlt;
-  $("neuer-ordner").hidden = Boolean(suche) || w.art === "art" || w.art === "favoriten";
+  $("neuer-ordner").hidden = Boolean(suche) || !["", "ordner"].includes(w.art);
   $("ansicht").querySelector("use").setAttribute("href",
     ansicht === "liste" ? "#i-kacheln" : "#i-liste");
   if (offen && !datei(offen) && $("blatt").open) schliessen();
 }
+
+const geteilte = () => daten.dateien.filter((d) => linksVon(d.id).length);
 
 function wegeZeigen(w, suche) {
   const punkt = (ziel, symbol, text, zahl, an) => el("a", { class: "weg", href: ziel,
@@ -256,6 +199,7 @@ function wegeZeigen(w, suche) {
     punkt("#", "alle", "Meine Dateien", daten.dateien.length, !suche && w.art === ""),
     punkt("#favoriten", "stern", "Favoriten", daten.dateien.filter((d) => d.fav).length,
       !suche && w.art === "favoriten"),
+    punkt("#geteilt", "link", "Geteilt", geteilte().length, !suche && w.art === "geteilt"),
     ...ARTEN.map(([art, text]) => punkt("#art/" + art, art, text,
       daten.dateien.filter((d) => d.art === art).length, !suche && w.wert === art)));
   pegelFuellen($("pegel"));
@@ -296,6 +240,7 @@ function artenZeigen(w, suche) {
   const kacheln = [
     kachel("#favoriten", "stern", "Favoriten", daten.dateien.filter((d) => d.fav),
       w.art === "favoriten", "nur-handy"),
+    kachel("#geteilt", "link", "Geteilt", geteilte(), w.art === "geteilt", "nur-handy"),
     ...ARTEN.map(([art, text]) => kachel("#art/" + art, art, text,
       daten.dateien.filter((d) => d.art === art), w.wert === art)),
   ];
@@ -329,24 +274,26 @@ function titelZeigen(w, suche, anzahl) {
 
 /** Sagt, was seit dem letzten Besuch von selbst geloescht wurde, und warnt vor der Grenze. */
 function hinweisZeigen() {
-  if (!$("meldung").hidden) return;
+  const belegtVon = $("meldung").hidden ? "" : $("meldung").className;
+  if (belegtVon.includes("schlecht")) return; // Ein Fehler bleibt stehen, bis ihn jemand schliesst.
   const gesehen = Number(merken("gesehen") || 0);
   const neu = daten.protokoll.filter((p) => p.wann > gesehen);
-  if (daten.protokoll.length) merken("gesehen", String(daten.protokoll[0].wann));
+  if (neu.length) merken("gesehen", String(neu[0].wann));
   if (neu.length && gesehen) {
     const namen = neu.slice(0, 2).map((p) => "„" + p.name + "“").join(", ");
     const mehr = neu.length > 2 ? " und " + (neu.length - 2) + " weitere" : "";
-    melden("Automatisch gelöscht: " + namen + mehr
-      + ". Mit einem Stern bleibt eine Datei immer da.", "");
+    melden("Automatisch gelöscht: " + namen + mehr + (neu.some((p) => p.grund === "virus")
+      ? ". Darin war ein Schadprogramm." : ". Mit einem Stern bleibt eine Datei immer da."), "");
     return;
   }
-  if (!gesehen && !daten.protokoll.length) merken("gesehen", "1");
+  if (!gesehen && !neu.length) merken("gesehen", "1");
   const { belegt, grenze, schwelle } = daten.speicher;
-  if (belegt / grenze >= schwelle - 0.08 && merken("gewarnt") !== new Date().toDateString()) {
+  if (!belegtVon && belegt / grenze >= schwelle - 0.08
+    && merken("gewarnt") !== new Date().toDateString()) {
     merken("gewarnt", new Date().toDateString());
     const prozent = Math.round((belegt / grenze) * 100);
-    melden("Der Speicher ist zu " + prozent + " % voll. Ab " + Math.round(schwelle * 100)
-      + " % löscht Drive die ältesten Dateien ohne Stern.", "");
+    melden("Dein Speicher ist zu " + prozent + " % voll. Ab " + Math.round(schwelle * 100)
+      + " % löscht Drive deine ältesten Dateien ohne Stern.", "");
   }
 }
 
@@ -374,6 +321,8 @@ function dateiZeile(d) {
       } },
     el("span", { class: "haken" }, bild("haken")), bildchen(d),
     el("span", { class: "angaben" }, el("b", { class: "kurz", text: d.name }), klein),
+    linksVon(d.id).length ? el("span", { class: "linkmarke", title: "Per Link geteilt" },
+      bild("link"), el("span", { class: "nur-vorlesen", text: "Per Link geteilt" })) : null,
     d.schutz.stufe !== "sauber" ? el("span", { class: "hinweismarke",
       title: "Ai-guard rät zur Vorsicht" }, bild("achtung"),
     el("span", { class: "nur-vorlesen", text: "Ai-guard rät zur Vorsicht" })) : null),
@@ -427,15 +376,17 @@ function leerZeigen(w, suche, anzahl) {
   if (anzahl) return;
   const texte = {
     suche: ["Keine Datei mit diesem Namen", "Die Suche schaut nur in die Namen, nicht in den Inhalt."],
+    geteilt: ["Noch nichts geteilt", "Öffne eine Datei und tippe auf „Link teilen“. Wer den Link hat, kann sie herunterladen."],
     favoriten: ["Noch keine Favoriten", "Tippe bei einer Datei auf den Stern. Dann löscht Drive sie nie von selbst."],
     art: ["Hier ist noch nichts", "Lade etwas hoch. Drive sortiert es von selbst ein."],
     ordner: ["Der Ordner ist leer", "Lade etwas hoch oder verschiebe Dateien hierher."],
-    alles: ["Lade deine erste Datei hoch", "Zum Beispiel vom Tablet. Danach holst du sie am Handy ab. Ai-guard prüft jede Datei."],
+    alles: ["Lade deine erste Datei hoch", "Zum Beispiel vom Tablet. Danach holst du sie am Handy ab. Ai-guard und ClamAV prüfen jede Datei."],
   };
   const [titel, text] = texte[suche ? "suche" : w.art || "alles"];
-  feld.replaceChildren(bild(suche ? "suche" : w.art === "favoriten" ? "stern" : "hoch"),
+  feld.replaceChildren(bild(suche ? "suche"
+    : { favoriten: "stern", geteilt: "link" }[w.art] || "hoch"),
     el("h2", { text: titel }), el("p", { text }));
-  if (!suche && w.art !== "favoriten") feld.append(knopf("hoch", "Hochladen", waehlen, "voll"));
+  if (!suche && !["favoriten", "geteilt"].includes(w.art)) feld.append(knopf("hoch", "Hochladen", waehlen, "voll"));
 }
 
 // -- Mehrere auswaehlen ---------------------------------------------------------------------------
@@ -464,6 +415,7 @@ function auswahlZeigen() {
     rund("runter", "Herunterladen", () => vieleHolen(ids)),
     rund("stern", alleFav ? "Sterne wegnehmen" : "Als Favoriten behalten", () => machen(
       () => api("/api/dateien", { tat: "favorit", ids, an: !alleFav }))),
+    rund("link", "Link teilen", () => linkMachen(ids)),
     rund("verschieben", "Verschieben", () => verschiebenFragen(ids)),
     rund("muell", "Löschen", () => loeschenFragen(ids)),
     rund("zu", "Auswahl beenden", auswahlAus));
@@ -509,18 +461,21 @@ function fensterZu(fenster) {
 }
 
 $("blatt").addEventListener("close", () => {
+  if ($("blatt").open) return; // schon wieder offen: Das Ereignis kommt erst nach dem Schliessen
   offen = "";
   // Sonst spielt ein Video hinter dem geschlossenen Fenster weiter.
   $("blatt").replaceChildren();
 });
-$("frage").addEventListener("close", () => $("frage").replaceChildren());
+$("frage").addEventListener("close", () => {
+  if (!$("frage").open) $("frage").replaceChildren();
+});
 
 const kopfzeile = (fenster, titel, ...mehr) => el("header", {},
   el("h2", { class: "kurz", text: titel }), ...mehr,
   rund("zu", "Schließen", () => fensterZu(fenster)));
 
 /** Eine Rueckfrage. `feld` ist ein Textfeld, `inhalt` freier Inhalt. */
-function fragen({ titel, text, feld, ja, rot, tun, mehr = [], inhalt }) {
+function fragen({ titel, text, feld, ja, rot, tun, mehr = [], inhalt, zu = "Abbrechen" }) {
   const fenster = $("frage");
   const eingabe = feld ? el("input", { value: feld.wert || "", maxlength: "180", required: true,
     autocomplete: "off" }) : null;
@@ -534,7 +489,8 @@ function fragen({ titel, text, feld, ja, rot, tun, mehr = [], inhalt }) {
   } }, el("h2", { text: titel }), text ? el("p", { class: "leise", text }) : null,
   eingabe ? el("label", {}, feld.name, eingabe) : null, inhalt,
   el("div", { class: "reihe" }, ...mehr,
-    knopf("", "Abbrechen", () => fenster.close()), ja ? senden : null));
+    knopf("", ja || zu !== "Abbrechen" ? zu : "Schließen", () => fenster.close()),
+    ja ? senden : null));
   fenster.replaceChildren(formular);
   oeffnen(fenster);
   if (eingabe) {
@@ -599,14 +555,16 @@ function verschiebenFragen(ids) {
   const gleich = new Set(ids.map((id) => datei(id).ordner));
   const hier = gleich.size === 1 ? [...gleich][0] : null;
   const ziele = el("div", { class: "ziele" });
+  const gezeigt = new Set();
   const dazu = (id, name, tiefe) => {
+    gezeigt.add(id);
     const k = el("button", { type: "button", disabled: id === hier, onclick: () => {
       $("frage").close();
       verschiebenNach(ids, id);
     } }, bild("alle"), el("span", { class: "kurz", text: name + (id === hier ? " (hier)" : "") }));
     k.style.setProperty("--tief-e", tiefe);
     ziele.append(k);
-    for (const o of daten.ordner.filter((x) => x.in === id && x.id !== id)
+    for (const o of daten.ordner.filter((x) => x.in === id && !gezeigt.has(x.id))
       .sort((a, b) => a.name.localeCompare(b.name, "de"))) dazu(o.id, o.name, tiefe + 1);
   };
   dazu("", "Meine Dateien", 0);
@@ -617,12 +575,7 @@ function verschiebenFragen(ids) {
 const adresse = (d, mehr = "") => "/api/datei/" + d.id
   + (d.schutz.stufe === "sauber" ? "" : "?trotzdem=1") + mehr;
 
-function holen(d) {
-  const a = el("a", { href: adresse(d), download: d.name });
-  document.body.append(a);
-  a.click();
-  a.remove();
-}
+const holen = (d) => ladenVon(adresse(d), d.name);
 
 function herunterladen(d) {
   if (d.schutz.stufe === "sauber") {
@@ -648,13 +601,13 @@ async function vieleHolen(ids) {
   }
 }
 
-/** Teilen: am Handy der kurze Weg in Fotos, Dateien oder eine andere App. */
-function teilenKnopf(d) {
+/** Am Handy der kurze Weg in Fotos, Dateien oder eine andere App. */
+function appKnopf(d) {
   const probe = new File([""], "probe.txt", { type: "text/plain" });
   if (!navigator.canShare?.({ files: [probe] }) || d.groesse > 60e6
       || d.schutz.stufe !== "sauber") return null;
   let bereit = null;
-  const k = knopf("auf", "Teilen", async () => {
+  const k = knopf("auf", "An App senden", async () => {
     try {
       if (!bereit) {
         k.disabled = true;
@@ -665,12 +618,12 @@ function teilenKnopf(d) {
         bereit = new File([await antwort.blob()], d.name, { type: typ });
       }
       await navigator.share({ files: [bereit] });
-      k.lastChild.textContent = "Teilen";
+      k.lastChild.textContent = "An App senden";
     } catch (fehler) {
       // Nach langem Laden will der Browser einen neuen Tipp auf den Knopf.
-      if (fehler.name === "NotAllowedError" && bereit) k.lastChild.textContent = "Jetzt teilen";
-      else if (fehler.name === "AbortError") k.lastChild.textContent = "Teilen";
-      else k.lastChild.textContent = "Teilen ging nicht";
+      if (fehler.name === "NotAllowedError" && bereit) k.lastChild.textContent = "Jetzt senden";
+      else if (fehler.name === "AbortError") k.lastChild.textContent = "An App senden";
+      else k.lastChild.textContent = "Senden ging nicht";
     } finally {
       k.disabled = false;
     }
@@ -699,8 +652,6 @@ function dateiOeffnen(id) {
   } else {
     gross.append(bild(d.art));
   }
-  const stand = sauber ? ["Ai-guard hat nichts gefunden", "Das ist kein voller Virenscanner. Öffne nur, was du kennst."]
-    : ["Ai-guard rät zur Vorsicht", d.schutz.gruende.join(" ")];
   const ordner = d.ordner ? ordnerVon(d.ordner)?.name : "Meine Dateien";
   const bleibt = d.fav ? "immer, weil es ein Favorit ist"
     : d.ende ? "noch " + zahlwort(tageBis(d.ende), "1 Tag", "Tage")
@@ -716,15 +667,132 @@ function dateiOeffnen(id) {
       el("div", { class: "taten" }, knopf("runter", "Herunterladen", () => herunterladen(d), "voll"),
         zeigbar && d.mime === "application/pdf" ? el("a", { class: "knopf", href: quelle,
           target: "_blank", rel: "noopener" }, bild("auf"), "Ansehen") : null,
-        teilenKnopf(d)),
-      el("div", { class: "wache" + (sauber ? "" : " vorsicht") }, bild(sauber ? "schild" : "achtung"),
-        el("div", {}, el("b", { text: stand[0] }), stand[1])),
+        knopf("link", "Link teilen", () => linkMachen([id])), appKnopf(d)),
+      wache(d), linkListe(linksVon(id)),
       helfer(d), fakten,
       el("div", { class: "taten" }, knopf("stift", "Umbenennen", () => umbenennen(d)),
         knopf("verschieben", "Verschieben", () => verschiebenFragen([id])),
         knopf("muell", "Löschen", () => loeschenFragen([id]), "rot"))));
   oeffnen($("blatt"));
   $("blatt").scrollTop = 0;
+}
+
+const datum = (iso) => new Date(iso + "T12:00:00").toLocaleDateString("de",
+  { day: "numeric", month: "long", year: "numeric" });
+
+/** Was die Pruefung ergab -- und ein Knopf, wenn ClamAV noch fehlt. */
+function wache(d) {
+  const s = d.schutz;
+  const offenGeblieben = s.clamav === "offen";
+  const gut = s.stufe === "sauber" && !offenGeblieben;
+  const [titel, text] = s.stufe !== "sauber" ? ["Ai-guard rät zur Vorsicht", s.gruende.join(" ")]
+    : offenGeblieben ? ["ClamAV hat noch nicht geprüft",
+      "Ai-guard hat nichts gefunden. Der Virenscanner war aber nicht erreichbar."]
+      : [s.clamav ? "Ai-guard und ClamAV haben nichts gefunden" : "Ai-guard hat nichts gefunden",
+        (s.signaturen ? "Virenliste vom " + datum(s.signaturen) + ". " : "")
+        + "Ganz neue Viren kennt kein Scanner. Öffne nur, was du kennst."];
+  const inhalt = el("div", {}, el("b", { text: titel }), text);
+  if (offenGeblieben) {
+    const k = knopf("", "Jetzt prüfen", async () => {
+      k.disabled = true;
+      k.textContent = "Prüft …";
+      if (await machen(() => api("/api/pruefen", { id: d.id }))) dateiOeffnen(d.id);
+    });
+    inhalt.append(k);
+  }
+  return el("div", { class: "wache" + (gut ? "" : " vorsicht") }, bild(gut ? "schild" : "achtung"),
+    inhalt);
+}
+
+// -- Links ----------------------------------------------------------------------------------------
+
+const linkAdresse = (l) => location.origin + "/t#" + l.marke;
+
+async function kopieren(text, k) {
+  const vorher = k.lastChild.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    k.lastChild.textContent = "Kopiert";
+  } catch {
+    k.lastChild.textContent = "Markier den Link";
+  }
+  setTimeout(() => { k.lastChild.textContent = vorher; }, 2500);
+}
+
+/** Der Link zum Kopieren und Verschicken. */
+function linkFeld(l) {
+  const adresse = linkAdresse(l);
+  const feld = el("input", { value: adresse, readonly: true, "aria-label": "Link",
+    onfocus: (e) => e.target.select() });
+  const k = knopf("kopieren", "Kopieren", () => kopieren(adresse, k), "voll");
+  return el("div", { class: "linkfeld" }, feld, el("div", { class: "taten" }, k,
+    navigator.share ? knopf("auf", "Senden", () => navigator.share({ url: adresse })
+      .catch(() => {})) : null));
+}
+
+function linkListe(links, mitNamen = false) {
+  if (!links.length) return null;
+  const namen = (l) => l.dateien.map((id) => datei(id)?.name).filter(Boolean).join(", ");
+  return el("section", { class: "links" }, el("h2", { text: links.length === 1 ? "Geteilt per Link"
+    : "Geteilt per Link (" + links.length + ")" }), ...links.map((l) => el("div", { class: "link" },
+    mitNamen ? el("b", { class: "kurz", text: namen(l) }) : null,
+    el("p", { class: "leise fein", text: [l.dateien.length > 1 ? dateienText(l.dateien.length) : "",
+      "gilt noch " + zahlwort(tageBis(l.bis), "1 Tag", "Tage"),
+      l.zahl + " von " + l.hoechstens + " Downloads", l.passwort ? "mit Passwort" : ""]
+      .filter(Boolean).join(" · ") }),
+    linkFeld(l), knopf("muell", "Link löschen", () => linkLoeschen(l)))));
+}
+
+function linkLoeschen(l) {
+  const zurueck = offen;
+  fragen({ titel: "Link löschen?", text: "Er geht dann sofort nicht mehr. Deine Dateien bleiben.",
+    ja: "Link löschen", rot: true, tun: async () => {
+      if (await machen(() => api("/api/teilen", { tat: "loeschen", id: l.id }))) {
+        if (zurueck && $("blatt").open) dateiOeffnen(zurueck);
+        if ($("einstellungen").open) einstellungen();
+      }
+    } });
+}
+
+/** Fragt Dauer, Anzahl und Passwort und zeigt danach den fertigen Link. */
+function linkMachen(ids) {
+  const geht = ids.filter((id) => datei(id)?.teilbar);
+  if (geht.length < ids.length) {
+    const grund = "Teilen geht nur mit Dateien, bei denen Ai-guard und ClamAV nichts gefunden haben.";
+    fragen({ titel: ids.length === 1 ? "Diese Datei lässt sich nicht teilen"
+      : dateienText(ids.length - geht.length) + " nicht teilbar", text: grund });
+    return;
+  }
+  const wahl = (name, stufen, vorgabe) => {
+    const feld = el("select", {}, ...stufen.map(([w, text]) => el("option", { value: w, text })));
+    feld.value = vorgabe;
+    return [el("label", {}, name, feld), feld];
+  };
+  const [tageFeld, tage] = wahl("Wie lange gilt der Link?",
+    [["1", "1 Tag"], ["7", "7 Tage"], ["30", "30 Tage"]], "7");
+  const [malFeld, mal] = wahl("Wie oft darf man herunterladen?",
+    [["1", "1-mal"], ["5", "5-mal"], ["20", "20-mal"], ["100", "100-mal"]], "20");
+  const passwort = el("input", { type: "text", autocomplete: "off", maxlength: "200",
+    placeholder: "Ohne Passwort", autocapitalize: "off", spellcheck: "false" });
+  const zurueck = offen;
+  fragen({
+    titel: ids.length === 1 ? "Link für „" + datei(ids[0]).name + "“"
+      : "Link für " + dateienText(ids.length),
+    text: "Wer den Link hat, kann die " + (ids.length === 1 ? "Datei" : "Dateien")
+      + " herunterladen, auch ohne Konto.",
+    inhalt: el("div", { class: "felder" }, tageFeld, malFeld,
+      el("label", {}, "Passwort (wenn du willst)", passwort)),
+    ja: "Link machen",
+    tun: async () => {
+      const neu = await machen(() => api("/api/teilen", { tat: "neu", ids,
+        tage: Number(tage.value), mal: Number(mal.value), passwort: passwort.value }));
+      if (!neu) return;
+      if (waehlt) auswahlAus();
+      if (zurueck) dateiOeffnen(zurueck);
+      fragen({ titel: "Dein Link ist fertig", inhalt: linkFeld(neu), zu: "Fertig",
+        text: passwort.value ? "Schick das Passwort getrennt vom Link." : "" });
+    },
+  });
 }
 
 /** Eine Reihe von Knoepfen, von denen genau einer gilt. */
@@ -959,7 +1027,7 @@ function fortschritt(u) {
   const anteil = Math.min(1, u.fertig / u.f.size);
   u.balken.style.setProperty("--anteil", anteil.toFixed(3));
   u.text.textContent = anteil < 1 ? Math.floor(anteil * 100) + " % von " + groesse(u.f.size)
-    : "Ai-guard prüft …";
+    : "Prüft auf Viren …";
 }
 
 async function einerHoch(u) {
@@ -982,7 +1050,7 @@ async function einerHoch(u) {
       }
     };
     await Promise.all([arbeiter(), arbeiter(), arbeiter()]);
-    u.text.textContent = "Ai-guard prüft …";
+    u.text.textContent = "Prüft auf Viren …";
     u.knopf.hidden = true;
     const ende = await fertigMelden(marke, await kleines);
     marke = "";
@@ -1104,7 +1172,7 @@ function einstellungen() {
       await api("/api/abmelden", { ueberall });
       schliessen();
       antworten.clear();
-      torZeigen(true);
+      torZeigen("anmelden");
     } catch (fehler) {
       stand.className = "fehler";
       stand.textContent = fehler.message;
@@ -1116,7 +1184,8 @@ function einstellungen() {
       el("div", { class: "block" }, el("h2", { text: "Speicher" }), streifen,
         el("p", { text: groesse(belegt) + " von " + groesse(grenze) + " belegt" }), legende,
         el("p", { class: "leise", text: "Ab " + Math.round(schwelle * 100)
-          + " % löscht Drive die ältesten Dateien. Dateien mit Stern bleiben immer da." })),
+          + " % löscht Drive deine ältesten Dateien. Dateien mit Stern bleiben immer da." })),
+      daten.links.length ? el("div", { class: "block" }, linkListe(daten.links, true)) : null,
       el("div", { class: "block" }, el("h2", { text: "Dateien automatisch löschen" }),
         el("label", {}, "Wann?", frist),
         el("p", { class: "leise", id: "frist-ok", role: "status",
@@ -1130,16 +1199,43 @@ function einstellungen() {
         el("p", { class: "leise", text: "Automatisch richtet sich nach deinem Gerät." })),
       daten.protokoll.length ? el("div", { class: "block" }, el("h2", { text: "Zuletzt automatisch gelöscht" }),
         el("ul", { class: "protokoll" }, ...daten.protokoll.slice(0, 8).map((p) => el("li", {}, p.name,
-          el("small", { text: tag(p.wann) + (p.grund === "voll" ? ", weil der Speicher voll war"
-            : ", weil die Frist um war") }))))) : null,
+          el("small", { text: tag(p.wann) + { voll: ", weil dein Speicher voll war",
+            virus: ", weil ein Schadprogramm darin war" }[p.grund] || ", weil die Frist um war" }))))) : null,
       app ? null : el("div", { class: "block" }, el("h2", { text: "Als App" }),
         el("p", { class: "leise", text: "iPhone und iPad: Tippe auf Teilen, dann auf „Zum Home-Bildschirm“. Android: Öffne das Menü und tippe auf „App installieren“." })),
       passwort,
       el("div", { class: "block" }, el("h2", { text: "Angemeldet als " + daten.name }),
         el("div", { class: "taten" }, knopf("", "Abmelden", () => abmelden(false)),
-          knopf("", "Auf allen Geräten abmelden", () => abmelden(true)))),
+          knopf("", "Auf allen Geräten abmelden", () => abmelden(true)),
+          knopf("", "Konto löschen", kontoLoeschen, "rot"))),
       el("p", { class: "leise", text: "Aquaticy Drive " + VERSION })));
   oeffnen($("einstellungen"));
+}
+
+function kontoLoeschen() {
+  const passwort = el("input", { type: "password", autocomplete: "current-password",
+    required: true });
+  const fehler = el("p", { class: "fehler", role: "alert" });
+  const senden = el("button", { class: "knopf rot", type: "submit", text: "Alles löschen" });
+  const fenster = $("frage");
+  fenster.replaceChildren(el("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    senden.disabled = true;
+    try {
+      await api("/api/konto/loeschen", { passwort: passwort.value });
+      fenster.close();
+      schliessen();
+      antworten.clear();
+      torZeigen("neu");
+    } catch (grund) {
+      fehler.textContent = grund.message;
+      senden.disabled = false;
+    }
+  } }, el("h2", { text: "Konto löschen?" }), el("p", { class: "leise",
+    text: "Alle deine Dateien, Ordner und Links sind dann weg, auch Favoriten. Das lässt sich nicht zurücknehmen." }),
+  el("label", {}, "Dein Passwort", passwort), fehler, el("div", { class: "reihe" },
+    knopf("", "Abbrechen", () => fenster.close()), senden)));
+  oeffnen(fenster);
 }
 
 // -- Start ----------------------------------------------------------------------------------------
@@ -1206,7 +1302,7 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 // Was ein anderes Geraet hochlaedt, soll hier von selbst auftauchen -- aber nur, solange jemand
-// die Seite wirklich benutzt.
+// die Seite wirklich benutzt: Jedes Nachsehen kostet einen Zugriff auf den Speicher.
 const nachsehen = (abstand) => {
   if (!daten || document.hidden || aktiv || waehlt || Date.now() - zuletzt < abstand
     || document.querySelector("dialog[open]")) return;
@@ -1219,16 +1315,14 @@ document.addEventListener("visibilitychange", () => {
   beruehrt = Date.now();
   nachsehen(3000);
 });
-setInterval(() => { if (Date.now() - beruehrt < 300000) nachsehen(25000); }, 30000);
+setInterval(() => { if (Date.now() - beruehrt < 150000) nachsehen(40000); }, 45000);
 
 async function anfangen() {
   try {
-    const stand = await api("/api/status");
-    if (stand.angemeldet) await laden();
-    else torZeigen(stand.konto);
+    await laden();
   } catch (fehler) {
-    torZeigen(true);
-    $("tor-fehler").textContent = fehler.message;
+    torZeigen("anmelden");
+    if (fehler.status !== 401) $("tor-fehler").textContent = fehler.message;
   }
 }
 

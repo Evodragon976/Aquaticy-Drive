@@ -15,14 +15,14 @@ PY = [sys.executable, "-m"]
 
 def _schritte() -> dict[str, list[str]]:
     schritte = {
-        "ruff": [*PY, "ruff", "check", "drive", "tests", "tools"],
+        "ruff": [*PY, "ruff", "check", "drive", "tests", "tools", "clamav"],
         "mypy": [*PY, "mypy"],
-        "bandit": [*PY, "bandit", "-q", "-r", "drive", "-ll", "-ii"],
+        "bandit": [*PY, "bandit", "-q", "-r", "drive", "clamav", "-ll", "-ii"],
         "pytest": [*PY, "pytest", *(["-n", "4"] if find_spec("xdist") else [])],
     }
     node = shutil.which("node")
     if node:
-        for datei in ("app.js", "farbe.js", "sw.js"):
+        for datei in ("app.js", "farbe.js", "gemeinsam.js", "sw.js", "teilen.js"):
             schritte[datei] = [node, "--check", f"drive/web/{datei}"]
     return schritte
 
@@ -38,6 +38,9 @@ def main() -> int:
     with ThreadPoolExecutor(4) as pool:
         ergebnisse = list(pool.map(_lauf, schritte.values()))
     fehler = 0
+    if not find_spec("playwright"):  # Sonst waere die Kette gruen, ohne die Oberflaeche zu pruefen.
+        fehler += 1
+        print("FEHLER browser: Playwright fehlt. Siehe AGENTS.md, Abschnitt Prüfen.")
     for name, (stand, ausgabe) in zip(schritte, ergebnisse, strict=True):
         fehler += stand != 0
         letzte = ausgabe.splitlines()[-1:] or [""]

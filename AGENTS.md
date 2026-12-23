@@ -3,26 +3,52 @@
 ## Prüfen
 
 ```bash
-pip install -c constraints.txt -e ".[dev]"   # dazu playwright und Chromium für den Browser-Test
+pip install -c constraints.txt -e ".[dev]"
+python -m playwright install chromium        # einmal, für die Oberfläche in einem echten Browser
 python tools/pruefung.py                     # alles, rund eine halbe Minute
 ```
 
-Vor jedem Commit muss das mit 0 enden. Kein Schritt braucht Netz, Vercel oder einen Schlüssel.
+Vor jedem Commit muss das mit 0 enden. Fehlt Playwright, ist das ein Fehler: Sonst wäre die Kette
+grün, ohne dass jemand die Oberfläche geprüft hat. Kein Schritt braucht Netz, Vercel, Docker oder
+einen Schlüssel.
+
+Wer etwas in `clamav/` ändert, baut zusätzlich das Bild: `docker build -t clamdienst clamav`, dann
+`docker run --rm -e PORT=8080 -p 8080:8080 clamdienst` und `curl localhost:8080/bereit`.
 
 ## Aufbau
 
-- `drive/app.py` Seite und API (WSGI, ohne Rahmenwerk). `drive/web/` die Oberfläche.
-- `ablage.py` Verzeichnis, Ordner, Hochladen in Teilen von 4 MB, Aufräumen (Frist, 80 %).
+- `drive/app.py` Seite und API (WSGI, ohne Rahmenwerk). `drive/web/` die Oberfläche: `app.js` die
+  App, `teilen.js` die Seite hinter einem Link (`/t#…`), `gemeinsam.js` für beide.
+- `konto.py` Konten und Anmeldung. `haushalt.py` das Verzeichnis aller Konten und die harten
+  Grenzen für Platz und Schreibvorgänge. `gemeinsam.py` Meldungen und Bremsen.
+- `ablage.py` Dateien eines Kontos: Ordner, Hochladen in Teilen von 4 MB, Aufräumen (Frist, 80 %).
+  `links.py` Teilen per Link.
 - `speicher.py` Vercel Blob oder ein Ordner am Rechner. `krypto.py` Verschlüsselung und Marken.
-- `konto.py` Anmeldung und Bremse. `aiguard.py` prüft Dateien. `arten.py` erkennt Dateiarten.
+- `aiguard.py` prüft Dateien mit eigenen Mustern und fragt `clamav.py`. Der Scanner selbst läuft
+  als eigener Dienst (`clamav/`). Große Dateien holt er bei `pruefstoff.py` ab, weil Vercel je
+  Anfrage nur 4,5 MB durchlässt.
 - `lesen.py` holt Text aus Dokumenten. `schreiber.py` wählt Sätze aus. `assistent.py` ist
   Aquaticy Standard und Max.
 
+Im Speicher: `konten` (alle Namen), `k/<konto>` (Verzeichnis eines Kontos), `d/<datei>/<teil>`,
+`v/<datei>` (Vorschau). Vorschau-Fassungen bei Vercel haben einen eigenen Bereich.
+
 ## Regeln
 
-- **Sicherheitsregeln nie abschwächen** (Ai-guard, Anmeldung, Herkunftsprüfung, Kopfzeilen,
-  Grenzen beim Entpacken). **Tests nie abschwächen, überspringen oder löschen.**
-- Favoriten löscht Drive nie von selbst. Gefährliche Dateien kommen nie ins Verzeichnis.
+- **Sicherheitsregeln nie abschwächen** (Ai-guard, ClamAV, Anmeldung, Herkunftsprüfung,
+  Kopfzeilen, Prüfsummen, Grenzen beim Entpacken). **Tests nie abschwächen, überspringen oder
+  löschen.**
+- Jeder Weg in `app.py` steht entweder in `OFFEN` (für die ganze Welt, festgehalten in
+  `tests/test_seite.py`) oder in `GESCHUETZT`. Ein neuer geschützter Weg gehört in die Angriffe in
+  `tests/test_fremd.py`.
+- Favoriten löscht Drive nie von selbst. Nie Dateien eines Kontos löschen, um einem anderen Platz
+  zu machen. Gefährliche Dateien kommen nie ins Verzeichnis.
+- Antwortet ClamAV nicht, heißt das Ergebnis „offen“, nie „sauber“. Teilen lässt sich nur, was
+  beide geprüft haben.
+- Der ClamAV-Dienst bekommt keine Geheimnisse. Vercel gibt jedem Dienst alle Variablen des
+  Projekts; `dienst.py` wirft sie beim Start weg.
+- Jeder Zugriff auf den Speicher zählt (siehe README, Grenzen). `tests/test_haushalt.py` hält
+  fest, was die häufigsten Schritte kosten. Wer ohne Anmeldung kommt, löst keinen Zugriff aus.
 - Dateien, Namen und Passwörter nie in Protokolle schreiben.
 - HTML und SVG aus Dateien nie anzeigen, nur herunterladen. In der Oberfläche Text nur mit
   `textContent`, kein Code und keine Stile in der Seite selbst (Content-Security-Policy).

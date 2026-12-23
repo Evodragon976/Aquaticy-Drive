@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
+import threading
+from collections import Counter
 from typing import Any
 from wsgiref.util import setup_testing_defaults
 
 import pytest
 
-CODE = "code-1234"
 PASSWORT = "Blaue Wellen 7"
 
 
@@ -65,19 +67,40 @@ class Geraet:
     def liste(self) -> dict[str, Any]:
         return self.json("GET", "/api/liste")
 
+    def konto(self, name: str = "Jo") -> Geraet:
+        """Legt ein Konto an und ist danach angemeldet."""
+        self.json("POST", "/api/registrieren", {"name": name, "passwort": PASSWORT})
+        assert self.status == 200
+        return self
+
+    @property
+    def wer(self) -> str:
+        """Die Kennung des angemeldeten Kontos (auch, wenn der Test die Uhr verstellt hat)."""
+        roh = self.keks.partition("=")[2].partition(".")[0]
+        return str(json.loads(base64.urlsafe_b64decode(roh + "=" * (-len(roh) % 4)))["k"])
+
 
 @pytest.fixture(autouse=True)
 def umgebung(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from drive import konto
+    from drive import clamav, konto, links
+    from drive.gemeinsam import Bremse
 
-    for name in ("VERCEL", "VERCEL_ENV", "BLOB_READ_WRITE_TOKEN", "BLOB_STORE_ID"):
+    for name in ("VERCEL", "VERCEL_ENV", "BLOB_READ_WRITE_TOKEN", "BLOB_STORE_ID", "CLAMAV_URL",
+                 "DRIVE_KONTEN", "DRIVE_KONTO_MB", "DRIVE_SCHREIBEN_MONAT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DRIVE_ORDNER", str(tmp_path / "speicher"))
     monkeypatch.setenv("DRIVE_SECRET", "t" * 48)
-    monkeypatch.setenv("DRIVE_SETUP_CODE", CODE)
     monkeypatch.setenv("DRIVE_SPEICHER_MB", "1000")
     monkeypatch.setenv("CRON_SECRET", "c" * 32)
-    monkeypatch.setattr(konto, "BREMSE", konto.Bremse(8, 900))
+    monkeypatch.setattr(konto, "BREMSE", Bremse(8, 900))
+    monkeypatch.setattr(konto, "BREMSE_NAME", Bremse(40, 900))
+    monkeypatch.setattr(konto, "BREMSE_NEU", Bremse(5, 3600))
+    monkeypatch.setattr(links, "_BESUCH", Bremse(120, 600))
+    monkeypatch.setattr(links, "_RATEN", Bremse(8, 900))
+    monkeypatch.setattr(links, "_RATEN_LINK", Bremse(60, 900))
+    monkeypatch.setattr(clamav, "_wach_seit", -1e9)
+    monkeypatch.setattr(clamav, "PAUSEN", (0.0, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(clamav, "_signaturen", "")
     # Dieselbe Rechnung, nur kuerzer -- sonst dauert jeder Test eine halbe Sekunde.
     import hashlib
 
@@ -87,13 +110,40 @@ def umgebung(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def frisch() -> Geraet:
-    """Ein Geraet ohne Anmeldung, noch ohne Konto."""
+    """Ein Geraet ohne Anmeldung."""
     return Geraet()
 
 
 @pytest.fixture
 def tablet() -> Geraet:
-    geraet = Geraet()
-    geraet.json("POST", "/api/einrichten", {"code": CODE, "name": "Jo", "passwort": PASSWORT})
-    assert geraet.status == 200
-    return geraet
+    return Geraet().konto("Jo")
+
+
+@pytest.fixture
+def fremd() -> Geraet:
+    """Jemand anderes mit einem eigenen Konto."""
+    return Geraet().konto("Kim")
+
+
+@pytest.fixture
+def zugriffe(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    """Zaehlt, wie oft der Speicher gebraucht wird -- Vercel gibt nur eine feste Zahl frei."""
+    from drive import speicher
+
+    zaehler: Counter[str] = Counter()
+    # Der Ordner liest beim Schreiben selbst nach, ob sich etwas geaendert hat -- das zaehlt nicht.
+    drin = threading.local()
+    for name in ("schreiben", "lesen", "auflisten", "loeschen"):
+        echt = getattr(speicher.Ordner, name)
+
+        def gezaehlt(self: Any, *a: Any, _name: str = name, _echt: Any = echt, **k: Any) -> Any:
+            if getattr(drin, "an", False):
+                return _echt(self, *a, **k)
+            zaehler[_name] += 1
+            drin.an = True
+            try:
+                return _echt(self, *a, **k)
+            finally:
+                drin.an = False
+        monkeypatch.setattr(speicher.Ordner, name, gezaehlt)
+    return zaehler

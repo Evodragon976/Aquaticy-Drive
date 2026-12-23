@@ -247,3 +247,71 @@ def test_a_missing_pdf_title_is_not_shown() -> None:
     blatt.drawString(50, 700, "Ein Satz ohne Titel im Dokument.")
     blatt.save()
     assert "Titel" not in dict(lesen.oeffnen("a.pdf", puffer.getvalue()).fakten)
+
+
+def _mappe(*zeilen: list[Any], formate: dict[str, str], ab_1904: bool = False) -> bytes:
+    import io
+
+    import openpyxl
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+
+    mappe = openpyxl.Workbook()
+    if ab_1904:
+        mappe.epoch = CALENDAR_MAC_1904
+    blatt = mappe.active
+    assert blatt is not None
+    for zeile in zeilen:
+        blatt.append(zeile)
+    for spalte, form in formate.items():
+        for zelle in blatt[spalte][1:]:
+            zelle.number_format = form
+    puffer = io.BytesIO()
+    mappe.save(puffer)
+    return puffer.getvalue()
+
+
+@pytest.mark.parametrize("ab_1904", [False, True])
+def test_excel_dates_read_like_dates(ab_1904: bool) -> None:
+    """Excel speichert den 15.3.2026 als 46096. Genau so stand es im Text, und Max addierte es."""
+    from datetime import datetime, time, timedelta
+
+    from drive import assistent, lesen
+
+    daten = _mappe(
+        ["Fällig", "Beginn", "Uhrzeit", "Dauer", "Anteil", "Betrag", "Farbe", "Text"],
+        [datetime(2026, 4, 1), datetime(2026, 3, 15, 8, 30), time(8, 24), timedelta(hours=26,
+         minutes=5), 0.19, 1234.56, 7, "Zahlung fällig bis 15.03.2026"],
+        [datetime(2026, 3, 15), datetime(2026, 3, 16, 17, 5, 9), time(23, 59, 58), timedelta(
+         minutes=90), 0.125, 100, 8, "zweite"],
+        formate={"A": "dd.mm.yyyy", "B": "yyyy\\-mm\\-dd\\ hh:mm:ss", "C": "h:mm", "D": "[h]:mm:ss",
+                 "E": "0.0%", "F": '#,##0.00\\ "€"', "G": "[Red]0"}, ab_1904=ab_1904)
+    dok = lesen.oeffnen("a.xlsx", daten)
+    (_, zeilen), = dok.tabelle
+    assert zeilen[1] == ["01.04.2026", "15.03.2026 08:30", "08:24", "26:05", "19 %", "1234.56",
+                         "7", "Zahlung fällig bis 15.03.2026"]
+    assert zeilen[2] == ["15.03.2026", "16.03.2026 17:05:09", "23:59:58", "1:30", "12,5 %", "100",
+                         "8", "zweite"]
+    bloecke = assistent.zusammenfassen("a.xlsx", dok, "max", 1)["bloecke"]
+    spalten = dict(next(b["paare"] for b in bloecke if b["art"] == "paare"))
+    assert spalten["Fällig"] == "von 15.03.2026 bis 01.04.2026"
+    assert spalten["Betrag"].startswith("Summe 1.334,56")
+    assert "46" not in str(spalten["Beginn"])
+
+
+def test_a_list_that_starts_with_a_date_has_no_heading() -> None:
+    from drive import assistent, lesen
+
+    dok = lesen.oeffnen("a.csv", b"01.03.2026;Miete\n02.03.2026;Strom\n")
+    bloecke = assistent.zusammenfassen("a.csv", dok, "max", 1)["bloecke"]
+    assert not any("Spalten: 01.03.2026" in str(b) for b in bloecke)
+
+
+@pytest.mark.parametrize(("name", "daten", "satz"), [
+    ("a.json", b'{"name": "Jo", "alter": 7}', "Das ist eine Datei mit Daten (JSON)."),
+    ("a.csv", b"a;b\n1;2\n3;4\n", "Das ist eine Tabelle (CSV)."),
+    ("a.txt", b"Kurzer Text ohne besonderen Anlass.", "Das ist eine Textdatei.")])
+def test_the_first_sentence_is_good_german(name: str, daten: bytes, satz: str) -> None:
+    from drive import assistent, lesen
+
+    dok = lesen.oeffnen(name, daten)
+    assert assistent.zusammenfassen(name, dok, "standard", 1)["bloecke"][0]["text"] == satz

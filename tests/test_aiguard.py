@@ -183,7 +183,8 @@ def test_danger_is_deleted_and_never_listed(tablet: Geraet, tmp_path: Path) -> N
     antwort = tablet.hoch("rechnung.pdf", PE)
     assert tablet.status == 422 and "Ai-guard" in antwort["fehler"]
     assert tablet.liste()["dateien"] == []
-    assert [p.name for p in (tmp_path / "speicher").rglob("*") if p.is_file()] == ["index"]
+    rest = {p.name for p in (tmp_path / "speicher").rglob("*") if p.is_file()}
+    assert rest == {"konten", tablet.wer}
 
 
 def test_the_raw_name_counts_not_the_cleaned_one(tablet: Geraet) -> None:

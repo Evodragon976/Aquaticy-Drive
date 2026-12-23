@@ -1,12 +1,13 @@
-"""Ai-guard fuer Dateien: sucht vor dem Speichern nach Schadsoftware.
+"""Ai-guard fuer Dateien: sucht vor dem Speichern nach Schadsoftware -- mit eigenen Mustern
+und mit dem Virenscanner ClamAV (``clamav.py``), der Millionen bekannte Viren kennt.
 
 Drei Stufen: ``sauber``, ``vorsicht`` (bleibt, mit Hinweis und Rueckfrage beim Herunterladen)
 und ``gefahr`` (wird sofort geloescht).
 
-Ai-guard arbeitet mit festen Mustern und fuehrt nie etwas aus: getarnte Programme, Makros, die
-von selbst starten, PDFs mit Startbefehl, Verknuepfungen und Skripte mit typischen Befehlen von
-Angreifern, ZIP-Bomben und Archive -- auch ineinander. Es ersetzt kein Antivirenprogramm: Eine
-neue, unbekannte Schadsoftware ohne solche Muster findet es nicht. Das sagt auch die Oberflaeche.
+Die eigenen Muster fuehren nie etwas aus: getarnte Programme, Makros, die von selbst starten,
+PDFs mit Startbefehl, Verknuepfungen und Skripte mit typischen Befehlen von Angreifern, ZIP-Bomben
+und Archive -- auch ineinander. Eine ganz neue, unbekannte Schadsoftware findet auch beides
+zusammen nicht immer. Das sagt auch die Oberflaeche.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
+from drive import clamav
 from drive.arten import endung, erkannt
 
 SAUBER, VORSICHT, GEFAHR = "sauber", "vorsicht", "gefahr"
@@ -75,6 +77,10 @@ class Fund:
 
     stufe: str = SAUBER
     gruende: list[str] = field(default_factory=list)
+    #: "sauber", "offen" (nicht erreichbar), "fund" -- leer, wenn es hier kein ClamAV gibt.
+    clamav: str = ""
+    #: Von welchem Tag die Signaturen waren, zum Beispiel "2026-12-22".
+    signaturen: str = ""
 
     def dazu(self, stufe: str, grund: str) -> None:
         if _RANG[stufe] > _RANG[self.stufe]:
@@ -83,7 +89,10 @@ class Fund:
             self.gruende.append(grund)
 
     def als_dict(self) -> dict[str, Any]:
-        return {"stufe": self.stufe, "gruende": self.gruende}
+        ergebnis: dict[str, Any] = {"stufe": self.stufe, "gruende": self.gruende}
+        if self.clamav:
+            ergebnis.update(clamav=self.clamav, signaturen=self.signaturen)
+        return ergebnis
 
 
 @dataclass
@@ -115,6 +124,18 @@ def pruefen(name: str, daten: bytes, *, roher_name_verdaechtig: bool = False) ->
         else:
             fund.dazu(VORSICHT, "Das Archiv ist entpackt zu groß, um alles zu prüfen.")
     return fund
+
+
+def mit_clamav(fund: Fund, kennung: str, datei: dict[str, Any], daten: bytes) -> None:
+    """Laesst zusaetzlich ClamAV pruefen. Was Ai-guard schon loescht, braucht das nicht mehr."""
+    if not clamav.an() or fund.stufe == GEFAHR:
+        return
+    fund.clamav, virus, fund.signaturen = clamav.pruefen(kennung, datei, daten)
+    if fund.clamav == "fund" and virus.startswith("Heuristics."):
+        # Eine Vermutung, kein bekannter Virus -- trifft zum Beispiel auch echte Werbe-Mails.
+        fund.dazu(VORSICHT, f"ClamAV findet sie verdächtig („{virus}“).")
+    elif fund.clamav == "fund":
+        fund.dazu(GEFAHR, f"ClamAV kennt sie als Schadprogramm („{virus}“).")
 
 
 def _datei(name: str, daten: bytes, fund: Fund, tiefe: int, budget: _Budget) -> None:

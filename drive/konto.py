@@ -1,64 +1,48 @@
-"""Ein Konto fuer alle eigenen Geraete: einrichten, anmelden, abmelden, Passwort aendern.
+"""Konten: neu anlegen, anmelden, abmelden, Passwort aendern, loeschen.
 
-Wer die Adresse kennt, kann damit noch nichts: Das Konto legt nur an, wer den Einrichtungscode
-(``DRIVE_SETUP_CODE``) hat, und danach gibt es kein zweites.
+Jeder kann sich ein Konto anlegen und sieht danach nur die eigenen Dateien. Es braucht keine
+E-Mail-Adresse -- darum laesst sich ein vergessenes Passwort auch nicht zuruecksetzen.
 """
 
 from __future__ import annotations
 
 import base64
-import os
 import secrets
 import threading
-import time
-from collections import OrderedDict, deque
 from typing import Any
 
-from drive import krypto
-from drive.ablage import Fehler, Stand, aendern
+from drive import haushalt, krypto
+from drive.ablage import aendern, anlegen, konto_loeschen, laden, leer, nachsehen
+from drive.gemeinsam import Bremse, Fehler, Stand
 
 SITZUNG = 60 * 86_400
 KEKS = "__Host-drive"
 MIN_PASSWORT = 10
 _ZU_LEICHT = ("passwort", "password", "aquaticy", "123456", "qwertz", "qwerty", "abcdef")
 
-
-class Bremse:
-    """Hoechstens so viele Fehlversuche je Adresse in einem Zeitfenster (je Instanz)."""
-
-    def __init__(self, versuche: int, sekunden: int) -> None:
-        self.versuche, self.sekunden = versuche, sekunden
-        self._zeiten: OrderedDict[str, deque[float]] = OrderedDict()
-        self._sperre = threading.Lock()
-
-    def pruefen(self, wer: str) -> None:
-        with self._sperre:
-            zeiten = self._zeiten.get(wer)
-            while zeiten and zeiten[0] < time.monotonic() - self.sekunden:
-                zeiten.popleft()
-            if zeiten and len(zeiten) >= self.versuche:
-                raise Fehler("Zu viele Versuche. Warte eine Viertelstunde.", 429)
-
-    def fehlversuch(self, wer: str) -> None:
-        with self._sperre:
-            self._zeiten.setdefault(wer, deque()).append(time.monotonic())
-            self._zeiten.move_to_end(wer)
-            while len(self._zeiten) > 5000:
-                self._zeiten.popitem(last=False)
-
-    def vergessen(self, wer: str) -> None:
-        with self._sperre:
-            self._zeiten.pop(wer, None)
-
-
+#: Fehlversuche je Adresse und je Name -- so hilft es auch nicht, die Adresse zu wechseln.
 BREMSE = Bremse(8, 15 * 60)
+BREMSE_NAME = Bremse(40, 15 * 60)
+#: Neue Konten je Adresse.
+BREMSE_NEU = Bremse(5, 3600, "Von hier kamen gerade viele neue Konten. Warte eine Stunde.")
 #: Zwei teure Passwort-Pruefungen gleichzeitig reichen -- mehr kosten nur Arbeitsspeicher.
 _RECHNEN = threading.BoundedSemaphore(2)
 
 
-def _hash(passwort: str, salz: bytes) -> str:
+def hash_von(passwort: str, salz: bytes) -> str:
     with _RECHNEN:
         return base64.b64encode(krypto.passwort_hash(passwort, salz)).decode("ascii")
+
+
+def schloss(passwort: str) -> dict[str, str]:
+    """Salz und Hash -- fuer Konten und fuer Links mit Passwort."""
+    salz = secrets.token_bytes(16)
+    return {"salz": base64.b64encode(salz).decode("ascii"), "hash": hash_von(passwort, salz)}
+
+
+def stimmt(schloss_: dict[str, Any], passwort: Any) -> bool:
+    return krypto.gleich(hash_von(str(passwort or "")[:200], base64.b64decode(schloss_["salz"])),
+                         schloss_["hash"])
 
 
 def _passwort_pruefen(passwort: Any, name: str) -> str:
@@ -75,84 +59,104 @@ def _passwort_pruefen(passwort: Any, name: str) -> str:
 
 
 def _neu(name: str, passwort: str) -> dict[str, Any]:
-    salz = secrets.token_bytes(16)
-    return {"name": name, "salz": base64.b64encode(salz).decode("ascii"),
-            "hash": _hash(passwort, salz), "epoche": secrets.token_hex(8)}
+    return {"name": name, **schloss(passwort), "epoche": secrets.token_hex(8)}
 
 
-def einrichten(code: Any, name: Any, passwort: Any, wer: str) -> str:
-    """Legt das eine Konto an. Returns: die Sitzung."""
-    BREMSE.pruefen(wer)
-    soll = os.environ.get("DRIVE_SETUP_CODE", "").strip()
-    if len(soll) < 8:
-        raise Fehler("Der Einrichtungscode fehlt auf dem Server (DRIVE_SETUP_CODE).", 503)
-    if not krypto.gleich(str(code or "").strip(), soll):
-        BREMSE.fehlversuch(wer)
-        raise Fehler("Der Einrichtungscode stimmt nicht.", 403)
+def registrieren(name: Any, passwort: Any, ip: str) -> str:
+    """Legt ein Konto an. Returns: die Sitzung."""
+    BREMSE_NEU.pruefen(ip)
     wie = " ".join(str(name or "").split())
     if not 2 <= len(wie) <= 40 or not wie.isprintable():
         raise Fehler("Der Name braucht 2 bis 40 Zeichen.")
-    konto = _neu(wie, _passwort_pruefen(passwort, wie))
-
-    def tun(stand: Stand) -> None:
-        if stand["konto"]:
-            raise Fehler("Das Konto gibt es schon. Melde dich an.", 409)
-        stand["konto"] = konto
-    aendern(tun)
-    return _sitzung(konto)
-
-
-def _sitzung(konto: dict[str, Any]) -> str:
-    return krypto.marke("sitzung", {"e": konto["epoche"]}, SITZUNG)
-
-
-def _stimmt(konto: dict[str, Any], passwort: Any) -> bool:
-    return krypto.gleich(_hash(str(passwort or "")[:200], base64.b64decode(konto["salz"])),
-                         konto["hash"])
+    geheim = _passwort_pruefen(passwort, wie)
+    haushalt.eintragen_pruefen(haushalt.laden()[0], wie)
+    BREMSE_NEU.zaehlen(ip)
+    wer = secrets.token_hex(6)
+    stand = leer()
+    stand["konto"] = _neu(wie, geheim)
+    # Erst das leere Verzeichnis, dann der Eintrag. War jemand mit demselben Namen schneller,
+    # bleibt nur ein leerer Rest, den die Nacht wegraeumt.
+    anlegen(wer, stand)
+    haushalt.eintragen(wer, wie)
+    return _sitzung(wer, stand["konto"])
 
 
-def anmelden(stand: Stand, name: Any, passwort: Any, wer: str) -> str:
-    BREMSE.pruefen(wer)
-    konto = stand["konto"]
-    if not konto:
-        raise Fehler("Es gibt noch kein Konto. Richte zuerst eins ein.", 409)
-    # Immer beides pruefen: Die Antwortzeit verraet so nicht, ob der Name stimmt.
-    richtig = _stimmt(konto, passwort)
-    if not (krypto.gleich(" ".join(str(name or "").split()).casefold(),
-                          konto["name"].casefold()) and richtig):
-        BREMSE.fehlversuch(wer)
+def _sitzung(wer: str, konto: dict[str, Any]) -> str:
+    return krypto.marke("sitzung", {"k": wer, "e": konto["epoche"]}, SITZUNG)
+
+
+#: Zum Rechnen, wenn es den Namen gar nicht gibt: Die Antwort dauert dann genauso lange.
+_NIEMAND = {"salz": base64.b64encode(b"niemand-niemand!").decode("ascii"), "hash": ""}
+
+
+def anmelden(name: Any, passwort: Any, ip: str) -> str:
+    wie = haushalt.schluessel(str(name or "")[:200])
+    BREMSE.pruefen(ip)
+    BREMSE_NAME.pruefen(wie)
+    wer = haushalt.finden(haushalt.laden()[0], wie) if wie else ""
+    konto = laden(wer)[0]["konto"] if wer else None
+    if not stimmt(konto or _NIEMAND, passwort) or not konto:
+        BREMSE.zaehlen(ip)
+        BREMSE_NAME.zaehlen(wie)
         raise Fehler("Name oder Passwort stimmt nicht.", 401)
-    BREMSE.vergessen(wer)
-    return _sitzung(konto)
+    BREMSE.vergessen(ip)
+    return _sitzung(wer, konto)
 
 
-def angemeldet(stand: Stand, marke: str) -> bool:
-    if not marke or not stand["konto"]:
-        return False
+def angemeldet(marke: str, *, frisch: bool = False) -> tuple[str, Stand] | None:
+    """Wem gehoert diese Sitzung? Returns: Konto und Verzeichnis, sonst None.
+
+    Eine falsche oder fehlende Marke kostet keinen Zugriff auf den Speicher. Ohne *frisch* reicht
+    ein Verzeichnis, das hoechstens ein paar Sekunden alt ist.
+    """
+    if not marke:
+        return None
     try:
         inhalt = krypto.marke_lesen("sitzung", marke)
     except krypto.KryptoFehler:
-        return False
-    return krypto.gleich(str(inhalt.get("e", "")), stand["konto"]["epoche"])
+        return None
+    wer, epoche = str(inhalt.get("k") or ""), str(inhalt.get("e") or "")
+
+    def tun(stand: Stand) -> Stand:
+        if not krypto.gleich(epoche, stand["konto"]["epoche"]):
+            raise Fehler("Melde dich noch einmal an.", 401)
+        return stand
+    try:
+        return wer, tun(laden(wer)[0]) if frisch else nachsehen(wer, tun)
+    except Fehler as exc:
+        if exc.status == 401:
+            return None
+        raise
 
 
-def ueberall_abmelden() -> str:
-    """Alle Geraete abmelden. Returns: eine neue Sitzung fuer dieses hier."""
-    def tun(stand: Stand) -> str:
+def ueberall_abmelden(wer: str) -> None:
+    def tun(stand: Stand) -> None:
         stand["konto"]["epoche"] = secrets.token_hex(8)
-        return _sitzung(stand["konto"])
-    return aendern(tun)
+    aendern(wer, tun, frei=True)
 
 
-def passwort_aendern(stand: Stand, alt: Any, neu: Any, wer: str) -> str:
-    BREMSE.pruefen(wer)
-    name = stand["konto"]["name"]
-    if not _stimmt(stand["konto"], alt):
-        BREMSE.fehlversuch(wer)
-        raise Fehler("Das bisherige Passwort stimmt nicht.", 403)
-    konto = _neu(name, _passwort_pruefen(neu, name))
+def _bestaetigen(wer: str, passwort: Any, ip: str) -> dict[str, Any]:
+    """Vor folgenreichen Schritten noch einmal das Passwort."""
+    BREMSE.pruefen(ip)
+    konto: dict[str, Any] = laden(wer)[0]["konto"]
+    if not stimmt(konto, passwort):
+        BREMSE.zaehlen(ip)
+        raise Fehler("Das Passwort stimmt nicht.", 403)
+    return konto
+
+
+def passwort_aendern(wer: str, alt: Any, neu: Any, ip: str) -> str:
+    bisher = _bestaetigen(wer, alt, ip)
+    konto = _neu(bisher["name"], _passwort_pruefen(neu, bisher["name"]))
 
     def tun(stand: Stand) -> None:
+        if stand["konto"]["hash"] not in (bisher["hash"], konto["hash"]):
+            raise Fehler("Das Passwort wurde gerade auf einem anderen Gerät geändert.", 409)
         stand["konto"] = konto
-    aendern(tun)
-    return _sitzung(konto)
+    aendern(wer, tun, frei=True)
+    return _sitzung(wer, konto)
+
+
+def loeschen(wer: str, passwort: Any, ip: str) -> None:
+    _bestaetigen(wer, passwort, ip)
+    konto_loeschen(wer)

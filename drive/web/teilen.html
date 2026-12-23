@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Geteilte Dateien · Aquaticy Drive</title>
+<meta name="description" content="Jemand hat Dateien mit dir geteilt.">
+<meta name="theme-color" content="#f3f7fa">
+<script src="/farbe.js"></script>
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="geteilt" data-version="__VERSION__">
+<svg class="vorrat" aria-hidden="true" focusable="false">
+  <symbol id="i-bild" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m5 17 4.5-4 3 2.6L16 12l4 4"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="3.5" y="6" width="12" height="12" rx="2"/><path d="m15.5 11 5-3v8l-5-3"/></symbol>
+  <symbol id="i-dokument" viewBox="0 0 24 24"><path d="M7 3.5h7l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V4.5a1 1 0 0 1 1-1zM14 3.5V8h4M9 12h6M9 15.5h6"/></symbol>
+  <symbol id="i-audio" viewBox="0 0 24 24"><path d="M9 17V6l10-2v11"/><circle cx="6.5" cy="17" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/></symbol>
+  <symbol id="i-andere" viewBox="0 0 24 24"><path d="M12 3.5 19.5 7.5v9L12 20.5 4.5 16.5v-9zM4.5 7.5 12 11.5l7.5-4M12 11.5v9"/></symbol>
+  <symbol id="i-runter" viewBox="0 0 24 24"><path d="M12 5v11m-4.5-4.5L12 16l4.5-4.5M5 15v3a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 18v-3"/></symbol>
+  <symbol id="i-schild" viewBox="0 0 24 24"><path d="M12 3.5 19 6v5.5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="m9 12 2.2 2.2L15 10"/></symbol>
+  <symbol id="i-achtung" viewBox="0 0 24 24"><path d="M12 4.5 20.5 19h-17zM12 10v4M12 16.5h.01"/></symbol>
+</svg>
+<main class="teilseite">
+  <a class="marke" href="/"><img src="/logo.png" alt="" width="34" height="34"><span>Aquaticy <b>Drive</b></span></a>
+  <h1 id="titel">Einen Moment …</h1>
+  <p id="text" class="leise"></p>
+  <form id="schloss" class="teilschloss" hidden>
+    <label>Passwort<input id="passwort" type="password" autocomplete="off" required maxlength="200"></label>
+    <button class="knopf voll" type="submit">Öffnen</button>
+  </form>
+  <p id="fehler" class="fehler" role="alert"></p>
+  <div id="dateien" class="dateien liste"></div>
+  <div id="alle"></div>
+  <p id="wache" class="wache" hidden></p>
+  <p class="leise fein">Mit Aquaticy Drive lädst du Dateien hoch und holst sie auf jedem Gerät ab. <a href="/">Mehr ansehen</a></p>
+</main>
+<noscript>Diese Seite braucht JavaScript.</noscript>
+<script src="/teilen.js" type="module"></script>
+</body>
+</html>

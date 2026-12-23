@@ -311,3 +311,34 @@ th { background: var(--mulde); font-weight: 620; }
 .nur-handy { display: none; }
 @media (max-width: 860px) { .nur-handy { display: grid; } }
 @media (min-width: 861px) { .leiste .marke { min-height: 40px; } }
+
+/* Konto anlegen */
+.textknopf { color: var(--blau-text); font-weight: 600; min-height: 32px; }
+.textknopf:hover { text-decoration: underline; }
+.mit-knopf { display: grid; grid-template-columns: 1fr auto; align-items: center; }
+.mit-knopf input { grid-column: 1 / -1; }
+.mit-knopf .textknopf { font-size: .9rem; }
+
+/* Links */
+.linkmarke { color: var(--blau-text); display: inline-flex; flex: none; }
+.linkmarke svg { width: 18px; height: 18px; }
+.links { display: grid; gap: 14px; }
+.link { display: grid; gap: 8px; padding: 14px; border-radius: 14px; border: 1px solid var(--linie); }
+.linkfeld { display: grid; gap: 8px; }
+.linkfeld input { margin: 0; font-size: .92rem; background-color: var(--mulde); }
+.felder { display: grid; gap: 14px; }
+.wache .knopf { margin-top: 10px; background: var(--flaeche); color: var(--tinte); }
+.umbruch { overflow-wrap: anywhere; }
+
+/* Seite hinter einem geteilten Link */
+.geteilt { background: radial-gradient(120% 60% at 50% 108%, var(--hauch), transparent 70%) var(--grund) fixed; }
+.teilseite { width: min(560px, 100%); margin: 0 auto; display: grid; gap: 16px;
+  padding: calc(28px + env(safe-area-inset-top)) 16px 48px; min-height: 100dvh; align-content: start; }
+.teilseite .marke { padding: 0; margin-bottom: 28px; }
+.teilseite .dateien.liste { margin: 0; border: 1px solid var(--linie); border-radius: var(--rund); }
+.teilseite .datei { padding-right: 6px; }
+.teilseite .datei:hover { background: none; }
+.teilseite #alle .knopf { width: 100%; }
+.teilseite #alle:empty { display: none; }
+.teilschloss { display: grid; gap: 14px; }
+.teilseite .wache { margin: 0; align-items: center; }

@@ -21,6 +21,8 @@ dev = [
     "bandit==1.9.4", "mypy==1.20.2", "pytest>=8.4,<10", "pytest-xdist>=3.6", "ruff>=0.14,<1",
     # Nur um in den Tests echte Dokumente zu erzeugen:
     "openpyxl>=3.1", "python-docx>=1.1", "python-pptx>=1.0", "reportlab>=4.2",
+    # Die Oberflaeche in einem echten Browser. Danach einmal: python -m playwright install chromium
+    "playwright>=1.60",
 ]
 
 [tool.setuptools]
@@ -59,9 +61,12 @@ ignore = ["RUF001", "RUF002", "RUF003", "S110", "SIM905", "SIM300"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S", "RUF012"]
+# Der Dienst startet nur feste Programme (clamd, freshclam) und ruft nur die Adresse auf, die
+# Vercel ihm gibt. Er lauscht im Container an allen Schnittstellen; von aussen fuehrt kein Weg hin.
+"clamav/dienst.py" = ["S104", "S310", "S603", "S606", "S607"]
 
 [tool.mypy]
-files = ["drive", "tools"]
+files = ["drive", "tools", "clamav"]
 strict = true
 
 [[tool.mypy.overrides]]

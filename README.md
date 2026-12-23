@@ -5,14 +5,18 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 
 ## Was Drive kann
 
+- **Eigenes Konto für alle:** Name und Passwort reichen, ohne E-Mail-Adresse. Jeder sieht nur die
+  eigenen Dateien.
 - **Hochladen und abholen:** Bilder, Videos, Dokumente und alles andere, je Datei bis 100 MB.
+- **Per Link teilen:** Wer den Link hat, kann die Datei herunterladen, auch ohne Konto. Du
+  bestimmst, wie lange und wie oft, und wenn du willst mit Passwort.
 - **Ordnen:** Ordner, Suche, Sortieren und Ansichten für Bilder, Videos, Dokumente und Audio.
-- **Ai-guard prüft jede Datei**, bevor sie in dein Drive kommt. Schadprogramme löscht er sofort.
-  Bei Verdacht warnt er dich vor dem Herunterladen.
+- **Ai-guard und ClamAV prüfen jede Datei**, bevor sie in dein Drive kommt. Schadprogramme werden
+  sofort gelöscht. Bei Verdacht warnt Ai-guard dich vor dem Herunterladen.
 - **Zusammenfassen:** Aquaticy Standard und Aquaticy Max sagen dir, worum es in einer Datei geht.
   Du kannst auch Fragen zur Datei stellen oder nur den Text öffnen.
-- **Platz schaffen:** Ab 80 % löscht Drive die ältesten Dateien. Außerdem hat jede Datei eine Frist
-  (am Anfang 90 Tage, änderbar in den Einstellungen).
+- **Platz schaffen:** Jedes Konto hat 250 MB. Ab 80 % löscht Drive deine ältesten Dateien. Außerdem
+  hat jede Datei eine Frist (am Anfang 90 Tage, änderbar in den Einstellungen).
 - **Favoriten bleiben:** Dateien mit Stern löscht Drive nie von selbst.
 - **Hell oder Schwarz:** Wähle das Aussehen in den Einstellungen. Automatisch richtet es sich nach
   deinem Gerät.
@@ -23,8 +27,10 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
   erfinden nichts. Max liest gründlicher und zeigt auch Termine, Beträge und Kontakte.
 - Sie lesen PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, E-Mails, Webseiten, Tabellen und
   Textdateien. Text auf Fotos und Scans können sie nicht lesen.
-- Ai-guard ist **kein voller Virenscanner**. Er kennt typische Tricks, aber nicht jeden Virus.
-- Es gibt ein Konto. Damit meldest du dich auf allen deinen Geräten an.
+- ClamAV kennt Millionen Viren, Ai-guard typische Tricks. Einen **ganz neuen Virus** können beide
+  übersehen. Öffne nur, was du kennst.
+- Teilen geht nur mit Dateien, bei denen beide nichts gefunden haben.
+- Ein vergessenes Passwort lässt sich **nicht zurücksetzen**.
 - Gelöscht ist gelöscht: Es gibt keinen Papierkorb.
 
 ## Sicherheit
@@ -32,24 +38,47 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 - Dateien, Namen und Vorschaubilder liegen verschlüsselt (AES-256-GCM) in einem privaten
   Vercel-Blob-Speicher. Der Schlüssel steht nur in den Einstellungen des Vercel-Projekts.
 - Es ist keine Ende-zu-Ende-Verschlüsselung: Der Server öffnet die Dateien, um sie zu prüfen und
-  zusammenzufassen.
+  zusammenzufassen. Wer das Vercel-Projekt verwaltet, könnte sie lesen.
+- ClamAV läuft in einem eigenen Container. Er bekommt weder Schlüssel noch Namen noch Zugang zum
+  Speicher.
+- Nach der Prüfung lässt sich eine Datei nicht mehr austauschen (Prüfsummen).
+- Die Marke eines Links steht hinter dem `#` der Adresse. Diesen Teil schickt der Browser nie von
+  selbst an einen Server.
 - Die Seite lädt nichts von fremden Adressen und schickt nichts an andere Dienste.
 - Nach acht falschen Passwörtern ist eine Viertelstunde Pause.
 
+## Grenzen im kostenlosen Vercel-Tarif
+
+Vercel gibt im Monat 1 GB Speicher, 2.000 Schreib- und 10.000 Lesezugriffe und 10 GB Übertragung
+frei. Wer darüber kommt, zahlt nichts, aber der Speicher ist dann bis zu 30 Tage gesperrt, und zwar
+für alle Konten. Drive bleibt beim Platz und beim Schreiben darunter: Es verteilt höchstens 930 MB
+und 1.600 Schreibvorgänge. Ein Foto kostet drei davon. Ist alles vergeben, gehen neue Uploads erst
+im nächsten Monat wieder. Herunterladen und Löschen geht weiter.
+
+Lesen und Übertragen zählt Drive nicht. Jeder kann ein Konto anlegen: Wer es darauf anlegt, kann
+diese Grenzen für alle aufbrauchen. Sind alle dabei, die du kennst, setze `DRIVE_KONTEN` auf `0`.
+Dann gibt es keine neuen Konten mehr.
+
 ## Auf Vercel einrichten
 
-1. Projekt aus diesem Repo anlegen.
+1. Projekt aus diesem Repo anlegen. Vercel baut daraus drei Dienste: Drive, ClamAV und einen
+   kleinen Helfer, bei dem ClamAV große Dateien abholt. Von außen erreichbar ist nur Drive.
 2. Einen **privaten** Blob-Speicher anlegen (Region Frankfurt) und mit dem Projekt verbinden.
 3. Diese Variablen setzen, dann neu bereitstellen:
 
 | Variable | Wofür |
 |---|---|
 | `DRIVE_SECRET` | Schlüssel für alle Dateien, mindestens 32 Zeichen. **Nie ändern**, sonst sind alle Dateien unlesbar. |
-| `DRIVE_SETUP_CODE` | Code für das Anlegen des Kontos, mindestens 8 Zeichen. |
 | `CRON_SECRET` | Schützt das tägliche Aufräumen, mindestens 16 Zeichen. |
-| `DRIVE_SPEICHER_MB` | Größe des Speichers in MB. Ohne Angabe: 1000. |
+| `DRIVE_KONTEN` | So viele Konten gibt es höchstens. Ohne Angabe: 50. `0`: keine neuen. |
+| `DRIVE_KONTO_MB` | Platz je Konto in MB. Ohne Angabe: 250. |
+| `DRIVE_SPEICHER_MB` | Größe des ganzen Speichers in MB. Ohne Angabe: 1000. |
+| `DRIVE_SCHREIBEN_MONAT` | Schreibvorgänge im Monat. Ohne Angabe: 1600. |
 
-4. Die Seite öffnen, Code eingeben und das Konto anlegen.
+Die ersten zwei sind Pflicht, der Rest nur, wenn du etwas ändern willst.
+
+Die Virenliste holt Vercel bei jeder neuen Fassung. Ist sie älter als drei Tage, holt ClamAV beim
+Start nach, was fehlt.
 
 ## Am eigenen Rechner
 
@@ -58,8 +87,10 @@ pip install -c constraints.txt -e .
 python tools/start.py
 ```
 
-Die Ausgabe nennt die Adresse und den Einrichtungscode. Die Dateien liegen dann im Ordner `daten`.
+Die Ausgabe nennt die Adresse. Die Dateien liegen dann im Ordner `daten`. ClamAV läuft hier nicht
+mit, es prüft nur Ai-guard.
 
 ## Lizenz
 
-MIT, siehe `LICENSE`.
+MIT, siehe `LICENSE`. ClamAV gehört nicht zu diesem Repo: Vercel lädt es beim Bauen als fertiges
+Bild. Es steht unter der GPL-2.0.

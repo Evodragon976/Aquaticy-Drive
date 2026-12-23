@@ -118,10 +118,12 @@ def zusammenfassen(name: str, dok: Dokument, modell: str, groesse: int) -> dict[
 
 
 def _artikel(was: str) -> str:
+    if was.startswith("Daten "):  # „Daten (JSON)“ hat keinen Artikel.
+        return "eine Datei mit " + was
     vorn = {"PDF": "eine", "Präsentation": "eine", "Textdatei": "eine", "Tabelle": "eine",
-            "Excel-Tabelle": "eine", "E-Mail": "eine", "Webseite": "eine", "Daten": ""}.get(
+            "Excel-Tabelle": "eine", "E-Mail": "eine", "Webseite": "eine"}.get(
                 was.split(" ")[0], "ein")
-    return f"{vorn} {was}".strip()
+    return f"{vorn} {was}"
 
 
 def _genauer(dok: Dokument, text: str, kern: list[str]) -> list[Block]:
@@ -189,6 +191,11 @@ def _als_zahl(text: str) -> float | None:
         return None
 
 
+def _als_datum(text: str) -> tuple[int, int, int] | None:
+    treffer = re.match(r"(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s+\d{1,2}:\d\d(?::\d\d)?)?$", text)
+    return (int(treffer[3]), int(treffer[2]), int(treffer[1])) if treffer else None
+
+
 def _schoen(wert: float) -> str:
     text = f"{wert:,.2f}".rstrip("0").rstrip(".")
     return text.replace(",", "§").replace(".", ",").replace("§", ".")
@@ -198,7 +205,9 @@ def _tabellen(dok: Dokument, genau: bool) -> list[Block]:
     bloecke: list[Block] = []
     for name, zeilen in dok.tabelle[:6 if genau else 2]:
         kopf = zeilen[0]
-        hat_kopf = len(zeilen) > 1 and all(_als_zahl(w) is None for w in kopf if w)
+        # Beginnt die erste Zeile mit einem Datum, ist sie schon ein Eintrag, keine Ueberschrift.
+        hat_kopf = (len(zeilen) > 1 and all(_als_zahl(w) is None for w in kopf if w)
+                    and not _als_datum(kopf[0]))
         titel = f"Tabelle „{name}“" if len(dok.tabelle) > 1 else "Das steht in der Tabelle"
         if hat_kopf:
             bloecke.append({"art": "liste", "titel": titel,
@@ -206,13 +215,17 @@ def _tabellen(dok: Dokument, genau: bool) -> list[Block]:
         if genau and hat_kopf:
             paare = []
             for i, spalte in enumerate(kopf[:40]):
-                werte = [_als_zahl(z[i]) for z in zeilen[1:] if i < len(z) and z[i]]
-                zahlen = [w for w in werte if w is not None]
-                if spalte and len(zahlen) >= 2 and len(zahlen) >= 0.8 * len(werte):
+                texte = [z[i] for z in zeilen[1:] if i < len(z) and z[i]]
+                zahlen = [w for w in map(_als_zahl, texte) if w is not None]
+                tage = sorted((d, t.split()[0]) for t in texte if (d := _als_datum(t)))
+                if spalte and len(tage) >= 2 and len(tage) >= 0.8 * len(texte):
+                    paare.append([spalte, f"von {tage[0][1]} bis {tage[-1][1]}"])
+                elif spalte and len(zahlen) >= 2 and len(zahlen) >= 0.8 * len(texte):
                     paare.append([spalte, f"Summe {_schoen(sum(zahlen))} · von "
                                           f"{_schoen(min(zahlen))} bis {_schoen(max(zahlen))}"])
             if paare:
-                bloecke.append({"art": "paare", "titel": "Zahlen je Spalte", "paare": paare[:15]})
+                bloecke.append({"art": "paare", "titel": "Die Spalten im Überblick",
+                                "paare": paare[:15]})
         bloecke.append({"art": "tabelle", "titel": "Die ersten Zeilen",
                         "zeilen": [z[:8] for z in zeilen[:11 if genau else 6]]})
     return bloecke

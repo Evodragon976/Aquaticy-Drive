@@ -34,6 +34,8 @@
   <symbol id="i-ordnerplus" viewBox="0 0 24 24"><path d="M4 7.5A1.5 1.5 0 0 1 5.5 6h4l2 2.5h7A1.5 1.5 0 0 1 20 10v7.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5zM12 11v5m-2.5-2.5h5"/></symbol>
   <symbol id="i-kacheln" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="6" height="6" rx="1.2"/><rect x="13.5" y="4.5" width="6" height="6" rx="1.2"/><rect x="4.5" y="13.5" width="6" height="6" rx="1.2"/><rect x="13.5" y="13.5" width="6" height="6" rx="1.2"/></symbol>
   <symbol id="i-liste" viewBox="0 0 24 24"><path d="M8.5 6.5H20M8.5 12H20M8.5 17.5H20M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14l4-4M11 7.5l1.6-1.6a4 4 0 0 1 5.7 5.7l-1.6 1.6M13 16.5l-1.6 1.6a4 4 0 0 1-5.7-5.7l1.6-1.6"/></symbol>
+  <symbol id="i-kopieren" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6A1.5 1.5 0 0 0 14 4.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></symbol>
   <symbol id="i-haken" viewBox="0 0 24 24"><path d="m5.5 12.5 4 4 9-9"/></symbol>
   <symbol id="i-auswahl" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="3"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
   <symbol id="i-schild" viewBox="0 0 24 24"><path d="M12 3.5 19 6v5.5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="m9 12 2.2 2.2L15 10"/></symbol>
@@ -52,12 +54,16 @@
     <img src="/logo.png" alt="" width="64" height="64">
     <h1 id="tor-titel">Aquaticy Drive</h1>
     <p id="tor-text" class="leise"></p>
-    <label id="feld-code" hidden>Einrichtungscode
-      <input name="code" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
     <label>Name<input name="name" autocomplete="username" autocapitalize="words" required maxlength="40"></label>
-    <label>Passwort<input name="passwort" type="password" required maxlength="200"></label>
+    <div class="mit-knopf">
+      <label for="tor-passwort">Passwort</label>
+      <button type="button" id="tor-zeigen" class="textknopf" aria-pressed="false">Anzeigen</button>
+      <input id="tor-passwort" name="passwort" type="password" required maxlength="200">
+    </div>
+    <p id="tor-hinweis" class="leise fein">Mindestens 10 Zeichen. Merk es dir gut: Ein vergessenes Passwort lässt sich nicht zurücksetzen.</p>
     <p id="tor-fehler" class="fehler" role="alert"></p>
     <button class="knopf voll" type="submit" id="tor-knopf">Anmelden</button>
+    <p class="leise"><span id="tor-frage"></span> <button type="button" id="tor-wechsel" class="textknopf"></button></p>
   </form>
 </main>
 

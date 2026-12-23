@@ -43,10 +43,10 @@ class Veraltet(SpeicherFehler):
 
 
 class Speicher(Protocol):
-    def lesen(self, pfad: str) -> tuple[bytes, str] | None: ...
+    def lesen(self, pfad: str, *, frisch: bool = True) -> tuple[bytes, str] | None: ...
 
     def schreiben(self, pfad: str, daten: bytes, *, nur_wenn: str | None = None,
-                  neu: bool = False) -> None: ...
+                  neu: bool = False) -> str: ...
 
     def loeschen(self, pfade: list[str]) -> None: ...
 
@@ -98,11 +98,14 @@ class Blob:
         return {"authorization": f"Bearer {token}", "x-api-version": API_VERSION,
                 "x-vercel-blob-store-id": kennung, **mehr}
 
-    def lesen(self, pfad: str) -> tuple[bytes, str] | None:
+    def lesen(self, pfad: str, *, frisch: bool = True) -> tuple[bytes, str] | None:
+        """*frisch* umgeht den Zwischenspeicher von Vercel. Teile von Dateien aendern sich nie --
+        aus dem Zwischenspeicher zaehlen sie nicht als Zugriff (10.000 im Monat sind frei)."""
         token, kennung = self._zugang()
         antwort = self._senden(
             "GET", f"https://{kennung}.private.blob.vercel-storage.com/{pfad}",
-            params={"cache": "0"}, headers={"authorization": f"Bearer {token}"})
+            params={"cache": "0"} if frisch else None,
+            headers={"authorization": f"Bearer {token}"})
         if antwort.status_code == 404:
             return None
         if antwort.status_code != 200:
@@ -110,7 +113,8 @@ class Blob:
         return antwort.content, antwort.headers.get("etag", "")
 
     def schreiben(self, pfad: str, daten: bytes, *, nur_wenn: str | None = None,
-                  neu: bool = False) -> None:
+                  neu: bool = False) -> str:
+        """Returns: die neue Fassung (leer, wenn Vercel sie nicht nennt)."""
         token, kennung = self._zugang()
         kopf = self._kopf(token, kennung, **{
             "x-vercel-blob-access": "private", "x-add-random-suffix": "0",
@@ -121,7 +125,11 @@ class Blob:
         antwort = self._senden("PUT", f"{API_URL}/", params={"pathname": pfad}, content=daten,
                                headers=kopf)
         if antwort.status_code in (200, 201):
-            return
+            try:
+                angaben = json.loads(antwort.content or b"{}")
+            except ValueError:
+                return ""
+            return str(angaben.get("etag") or "") if isinstance(angaben, dict) else ""
         text = antwort.text[:300]
         if antwort.status_code in (409, 412) or "precondition" in text or (
                 neu and "already exists" in text):
@@ -172,7 +180,7 @@ class Ordner:
             raise SpeicherFehler("Ungültiger Pfad.")
         return self.wurzel / pfad
 
-    def lesen(self, pfad: str) -> tuple[bytes, str] | None:
+    def lesen(self, pfad: str, *, frisch: bool = True) -> tuple[bytes, str] | None:
         try:
             daten = self._pfad(pfad).read_bytes()
         except FileNotFoundError:
@@ -180,7 +188,7 @@ class Ordner:
         return daten, hashlib.sha256(daten).hexdigest()
 
     def schreiben(self, pfad: str, daten: bytes, *, nur_wenn: str | None = None,
-                  neu: bool = False) -> None:
+                  neu: bool = False) -> str:
         with _ORDNER_SPERRE:
             alt = self.lesen(pfad)
             if (neu and alt is not None) or (
@@ -191,6 +199,7 @@ class Ordner:
             neben = ziel.with_name(ziel.name + ".neu")
             neben.write_bytes(daten)
             neben.replace(ziel)
+            return hashlib.sha256(daten).hexdigest()
 
     def loeschen(self, pfade: list[str]) -> None:
         for pfad in pfade:

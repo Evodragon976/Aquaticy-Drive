@@ -31,11 +31,10 @@ def main() -> None:
         geheim.chmod(0o600)
     os.environ["DRIVE_ORDNER"] = str(ordner / "speicher")
     os.environ.setdefault("DRIVE_SECRET", geheim.read_text(encoding="utf-8"))
-    code = os.environ.setdefault("DRIVE_SETUP_CODE", secrets.token_hex(5))
     from drive.app import app
 
     with make_server("127.0.0.1", port, app, Server, Leise) as server:
-        print(f"Aquaticy Drive: http://localhost:{port}  Einrichtungscode: {code}", flush=True)
+        print(f"Aquaticy Drive: http://localhost:{port}", flush=True)
         server.serve_forever()
 
 

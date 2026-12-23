@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,10 @@ MB = 1000 * 1000
 
 def _dateien(geraet: Geraet) -> dict[str, dict[str, Any]]:
     return {d["name"]: d for d in geraet.liste()["dateien"]}
+
+
+def _stand(geraet: Geraet) -> dict[str, Any]:
+    return ablage.laden(geraet.wer)[0]
 
 
 def _zeit(monkeypatch: pytest.MonkeyPatch, tage: float) -> None:
@@ -35,6 +40,32 @@ def test_upload_on_the_tablet_download_on_the_phone(tablet: Geraet) -> None:
     assert geholt == inhalt and handy.kopf["content-length"] == str(len(inhalt))
     assert handy.kopf["content-disposition"].startswith("attachment")
     assert "Urlaub%20Gr%C3%B6%C3%9Fe.bin" in handy.kopf["content-disposition"]
+
+
+def test_a_second_server_with_an_older_index_looks_again(
+        tablet: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auf Vercel laufen mehrere Server, und jeder merkt sich das Verzeichnis ein paar Sekunden.
+
+    Was gerade ueber einen anderen Server kam, darf deshalb nicht „fehlen“ -- und ein aelterer
+    Stand darf nichts ueberschreiben.
+    """
+    alt = OrderedDict(ablage._MERKER)
+    datei = tablet.hoch("neu.txt", b"hallo")["id"]
+
+    def zweiter_server() -> None:
+        monkeypatch.setattr(ablage, "_MERKER", OrderedDict(alt))
+        assert not (ablage._gemerkt(tablet.wer) or ({}, ""))[0]["dateien"]
+
+    zweiter_server()
+    assert tablet.ruf("GET", f"/api/datei/{datei}") == b"hallo"
+    zweiter_server()
+    tablet.json("POST", "/api/dateien", {"tat": "umbenennen", "id": datei, "name": "anders.txt"})
+    assert tablet.status == 200
+    zweiter_server()
+    tablet.json("POST", "/api/ordner", {"tat": "neu", "name": "Reise", "in": ""})
+    assert tablet.status == 200
+    assert [o["name"] for o in tablet.liste()["ordner"]] == ["Reise"]
+    assert list(_dateien(tablet)) == ["anders.txt"]
 
 
 def test_nothing_lies_in_the_storage_in_the_clear(tablet: Geraet, tmp_path: Path) -> None:
@@ -62,6 +93,19 @@ def test_ranges_for_videos(tablet: Geraet, bereich: str, von: int, bis: int | No
     assert teil == (inhalt[von:] if bis is None else inhalt[von:bis + 1])
     tablet.ruf("GET", f"/api/datei/{kennung}", range="bytes=99999999-")
     assert tablet.status == 416
+
+
+def test_zero_last_bytes_are_no_range(tablet: Geraet) -> None:
+    """„bytes=-0“ gab 206 mit „bytes 10-9/10“ -- das ist kein Bereich."""
+    kennung = tablet.hoch("a.bin", b"0123456789")["id"]
+    for bereich in ("bytes=-0", "bytes=99-", "bytes=5-4", "bytes=10-"):
+        tablet.ruf("GET", f"/api/datei/{kennung}", range=bereich)
+        assert tablet.status == 416, bereich
+    assert tablet.ruf("GET", f"/api/datei/{kennung}", range="bytes=-99") == b"0123456789"
+    assert tablet.kopf["content-range"] == "bytes 0-9/10"
+    tablet.ruf("HEAD", f"/api/datei/{kennung}", range="bytes=2-3")
+    assert tablet.status == 200 and tablet.kopf["content-length"] == "10"
+    assert "content-range" not in tablet.kopf, "Bereiche gibt es nur bei GET"
 
 
 def test_html_and_svg_never_run_on_our_address(tablet: Geraet) -> None:
@@ -167,8 +211,8 @@ def test_deleting_removes_the_bytes(tablet: Geraet, tmp_path: Path) -> None:
     assert tablet.ruf("GET", f"/api/vorschau/{kennung}").startswith(b"\xff\xd8\xff")
     assert tablet.kopf["content-type"] == "image/jpeg"
     tablet.json("POST", "/api/dateien", {"tat": "loeschen", "ids": [kennung, "gibtsnicht"]})
-    rest = [p.name for p in (tmp_path / "speicher").rglob("*") if p.is_file()]
-    assert rest == ["index"]
+    rest = {p.name for p in (tmp_path / "speicher").rglob("*") if p.is_file()}
+    assert rest == {"konten", tablet.wer}
 
 
 @pytest.mark.parametrize("bild", ["kein base64!", base64.b64encode(b"<svg>").decode(),
@@ -247,11 +291,11 @@ def test_the_daily_job(tablet: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
     basis = time.time()
     monkeypatch.setattr("drive.ablage.time.time", lambda: basis + 91 * 86400)
     assert _cron(tablet)["geloescht"] == 1
-    stand = ablage.laden()[0]
+    stand = _stand(tablet)
     assert [d["name"] for d in stand["dateien"].values()] == ["bleibt.txt"]
     assert stand["protokoll"][0]["grund"] == "frist"
     # Stern weg: Die Frist beginnt neu -- nicht schon in der naechsten Nacht geloescht.
-    ablage.favorit([stern], False)
+    ablage.favorit(tablet.wer, [stern], False)
     assert _cron(tablet)["geloescht"] == 0
 
 
@@ -281,7 +325,7 @@ def test_a_shorter_deadline_starts_today(tablet: Geraet, monkeypatch: pytest.Mon
     _zeit(monkeypatch, 60)
     tablet.json("POST", "/api/frist", {"tage": 7})
     # Die Datei ist 60 Tage alt; sie faellt erst in 7 Tagen weg, nicht heute Nacht.
-    ende = next(iter(ablage.ansicht(ablage.laden()[0])["dateien"]))["ende"]
+    ende = next(iter(ablage.ansicht(_stand(tablet))["dateien"]))["ende"]
     assert ende - ablage.time.time() > 6.9 * 86400
     for falsch in (3, -1, "7", False, None, [7]):
         tablet.json("POST", "/api/frist", {"tage": falsch})
@@ -298,7 +342,7 @@ def test_two_devices_at_once_lose_nothing(tablet: Geraet) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(6) as pool:
-        list(pool.map(lambda n: ablage.ordner_anlegen(f"Ordner {n}", ""), range(6)))
+        list(pool.map(lambda n: ablage.ordner_anlegen(tablet.wer, f"Ordner {n}", ""), range(6)))
     assert len(tablet.liste()["ordner"]) == 6
 
 
@@ -306,8 +350,7 @@ def test_a_wrong_secret_never_overwrites_the_index(
         tablet: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
     tablet.hoch("a.txt", b"abc")
     monkeypatch.setenv("DRIVE_SECRET", "x" * 48)
-    tablet.ruf("POST", "/api/einrichten", {"code": "code-1234", "name": "Neu",
-                                           "passwort": "Neue Wellen 88"})
+    tablet.ruf("POST", "/api/registrieren", {"name": "Neu", "passwort": "Neue Wellen 88"})
     assert tablet.status == 502
     monkeypatch.setenv("DRIVE_SECRET", "t" * 48)
     assert "a.txt" in _dateien(tablet)
