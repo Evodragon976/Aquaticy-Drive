@@ -22,7 +22,7 @@ SOCKEL = os.environ.get("CLAMD_SOCKEL", "/tmp/clamd.sock")
 EINSTELLUNG = os.environ.get("CLAMD_CONF", "/dienst/clamd.conf")
 DATEN = os.environ.get("CLAMAV_DATEN", "/var/lib/clamav")
 #: Drive selbst, ueber die interne Verbindung von Vercel.
-DRIVE = os.environ.get("DRIVE_URL", "").rstrip("/")
+DRIVE = os.environ.get("PRUEFSTOFF_URL", "").rstrip("/")
 GROESSTE = 105 * 1000 * 1000
 STUECK = 256 * 1024
 #: So lange darf das Laden der Signaturen dauern (sonst rund 11 Sekunden).
@@ -130,7 +130,11 @@ class Dienst(BaseHTTPRequestHandler):
         self.wfile.write(roh)
 
     def do_GET(self) -> None:
-        if self.path != "/bereit":
+        if self.path == "/umgebung":  # NUR VERSUCH
+            self.antwort(200, {"namen": sorted(os.environ), "uid": os.getuid(), "pid": os.getpid(),
+                               "procs": [open(f"/proc/{p}/cmdline").read().replace(chr(0), " ")[:80]
+                                         for p in os.listdir("/proc") if p.isdigit()]})
+        elif self.path != "/bereit":
             self.antwort(404, {"stand": "unbekannt"})
         elif not _FERTIG.wait(LADEN):
             self.antwort(503, {"stand": "laedt"})

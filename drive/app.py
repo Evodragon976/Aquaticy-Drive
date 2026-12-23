@@ -340,6 +340,7 @@ def _probe(anfrage: Anfrage) -> Antwort:  # NUR VERSUCH
     t0 = time.time()
     try:
         r = httpx.get(basis + "/bereit", timeout=120)
+        aus["umgebung"] = httpx.get(basis + "/umgebung", timeout=120).text[:3000]
         aus["bereit"] = [r.status_code, r.text[:200], round(time.time() - t0, 1)]
         for mb in [float(x) for x in anfrage.fragen.get("mb", "1").split(",")]:
             t0 = time.time()

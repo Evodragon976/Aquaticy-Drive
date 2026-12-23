@@ -30,11 +30,21 @@
       "bindings": [
         {
           "type": "service",
-          "service": "drive",
+          "service": "pruefstoff",
           "format": "url",
-          "env": "DRIVE_URL"
+          "env": "PRUEFSTOFF_URL"
         }
       ]
+    },
+    "pruefstoff": {
+      "root": "./",
+      "entrypoint": "drive.pruefstoff:app",
+      "functions": {
+        "drive/pruefstoff.py": {
+          "maxDuration": 120,
+          "excludeFiles": "{tests,clamav}/**"
+        }
+      }
     }
   },
   "rewrites": [
