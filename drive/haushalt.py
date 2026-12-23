@@ -61,10 +61,14 @@ def je_konto() -> int:
 
 
 def grenzen(reserve: bool = False) -> Verbrauch:
-    """So viel darf Drive in 30 Tagen verbrauchen. Loeschen (*reserve*) darf ein Achtel mehr."""
-    alle = [zahl("DRIVE_SCHREIBEN_MONAT", 1600, 100, 100_000_000),
+    """So viel darf Drive in 30 Tagen verbrauchen. Loeschen (*reserve*) darf ein Achtel mehr.
+
+    Der Abstand zu Vercels Grenzen ist Absicht: Vorschau-Fassungen und das naechtliche Aufraeumen
+    nutzen denselben Speicher und zaehlen dort mit.
+    """
+    alle = [zahl("DRIVE_SCHREIBEN_MONAT", 1400, 100, 100_000_000),
             zahl("DRIVE_LESEN_MONAT", 7000, 500, 1_000_000_000),
-            zahl("DRIVE_DATEN_GB", 8, 1, 1_000_000) * 1_000_000_000]
+            zahl("DRIVE_DATEN_GB", 7, 1, 1_000_000) * 1_000_000_000]
     return [n + n // 8 for n in alle] if reserve else alle
 
 

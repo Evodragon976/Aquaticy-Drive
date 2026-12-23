@@ -97,8 +97,8 @@ def test_at_night_what_was_not_needed_is_given_back(
 
 @pytest.fixture
 def knapp(monkeypatch: pytest.MonkeyPatch) -> tuple[int, int, int]:
-    """Kleine Grenzen. Returns: was Vercel dann hoechstens hergibt (bei Drive: 2.000 statt 1.600
-    Schreibzugriffe, 10.000 statt 7.000 Lesezugriffe, 10 statt 8 GB)."""
+    """Kleine Grenzen. Returns: was Vercel dann hoechstens hergibt, im selben Verhaeltnis wie in
+    echt (etwa 10.000 statt 7.000 Lesezugriffe)."""
     klein = [240, 700, 160 * MB]
     monkeypatch.setattr(haushalt, "grenzen", lambda reserve=False: [
         n + n // 8 * reserve for n in klein])
@@ -583,10 +583,11 @@ def test_the_limits_can_be_changed(monkeypatch: pytest.MonkeyPatch, wert: str, z
 
 
 def test_the_limits_stay_below_those_of_vercel(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mit Reserve. Vercel gibt 2.000 Schreib-, 10.000 Lesezugriffe und 10 GB her."""
+    """Vercel gibt 2.000 Schreib-, 10.000 Lesezugriffe und 10 GB her. Ein Fuenftel Abstand bleibt
+    fuer alles, was Drive nicht zaehlt: Vorschau-Fassungen, Auflisten, Seiten."""
     for sonst, loeschen, vercel in zip(haushalt.grenzen(), haushalt.grenzen(True),
                                        [2000, 10_000, 10_000 * MB], strict=True):
-        assert sonst < loeschen < vercel
+        assert sonst < loeschen <= vercel * 8 // 10
     monkeypatch.setenv("DRIVE_SCHREIBEN_MONAT", "50000")
     monkeypatch.setenv("DRIVE_LESEN_MONAT", "60000")
     monkeypatch.setenv("DRIVE_DATEN_GB", "70")
