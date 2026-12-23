@@ -97,6 +97,126 @@ export function ladenVon(adresse, name) {
   a.remove();
 }
 
+// -- Video und Ton --------------------------------------------------------------------------------
+
+/** Zwei Teile (ablage.py). An dieser Grenze holt der Server keinen doppelt aus dem Speicher. */
+const STUECK = 8 * 1024 * 1024;
+/** Adresse aufgebraucht oder abgelaufen. */
+const VERBRAUCHT = [410, 404];
+let ganzDa = "";
+let laedt = null;
+
+/** Bricht das Laden ab und gibt den Arbeitsspeicher wieder frei. */
+export function loslassen() {
+  laedt?.abort();
+  URL.revokeObjectURL(ganzDa);
+  laedt = null;
+  ganzDa = "";
+}
+
+/** Laedt die ganze Datei, Stueck fuer Stueck. Reisst die Verbindung ab, geht es dort weiter. Und wer
+    das Fenster schliesst, hat hoechstens ein Stueck umsonst bestellt. */
+async function ganzLaden(weg, ganz, signal, stand, erneuern) {
+  const teile = [];
+  let typ = "";
+  let da = 0;
+  let versuch = 0;
+  let erneuert = -1;
+  while (da < ganz) {
+    const bis = Math.min((Math.floor(da / STUECK) + 1) * STUECK, ganz) - 1;
+    try {
+      await anfragen(weg, { signal, headers: { Range: `bytes=${da}-${bis}` } }, async (antwort) => {
+        typ = antwort.headers.get("Content-Type");
+        const leser = antwort.body.getReader();
+        for (let t = await leser.read(); !t.done; t = await leser.read()) {
+          teile.push(t.value);
+          da += t.value.length;
+          versuch = 0;
+          stand.textContent = "Lädt … " + Math.floor((da / ganz) * 100) + " %";
+        }
+        if (da <= bis) throw new Error("Das war noch nicht alles.");
+      });
+    } catch (fehler) {
+      if (erneuern && VERBRAUCHT.includes(fehler.status) && erneuert !== da) {
+        erneuert = da;
+        weg = await erneuern();
+      } else if (fehler.status || signal.aborted || ++versuch > 3) {
+        throw fehler;
+      } else {
+        await new Promise((f) => { setTimeout(f, 1000 * versuch); });
+      }
+    }
+  }
+  return URL.createObjectURL(new Blob(teile, { type: typ }));
+}
+
+/** Returns: eine Adresse, die geht. Eine neue zaehlt als Abruf. Darum gibt es sie nur, wenn die alte
+    wirklich nichts mehr hergibt. */
+async function gehtNoch(weg, erneuern) {
+  try {
+    await anfragen(weg, { headers: { Range: "bytes=0-0" } }, (antwort) => antwort.arrayBuffer());
+    return weg;
+  } catch (fehler) {
+    if (!erneuern || !VERBRAUCHT.includes(fehler.status)) throw fehler;
+    return erneuern();
+  }
+}
+
+/** Spielt eine Datei ab: `feld` zeigt erst den Fortschritt, dann den Spieler. Geht es nicht, sagt
+    `kaputt` warum. Ohne Grund kennt der Browser das Format nicht. `erneuern` holt eine neue Adresse.
+
+    Vercel merkt nicht, wenn ein Browser mitten in der Datei abbricht, und liefert ins Leere weiter.
+    Chrome und Firefox bekommen darum nur kleine Happen (app.py). Safari und jeder Browser auf dem
+    iPhone bestellen aber nach jedem Sprung alles bis zum Ende. Dort laedt die Datei einmal ganz,
+    und danach kostet Springen nichts mehr. Kleine Dateien ueberall genauso. */
+export async function abspielen(feld, { art, weg, groesse: ganz, poster, kaputt, erneuern }) {
+  const stand = el("p", { class: "arbeitet", text: "Lädt …" });
+  feld.replaceChildren(stand);
+  loslassen();
+  const stroemt = ganz > STUECK && !navigator.vendor.startsWith("Apple");
+  if (!stroemt) {
+    laedt = new AbortController();
+    weg = await ganzLaden(weg, ganz, laedt.signal, stand, erneuern);
+    ganzDa = weg;
+  }
+  if (!feld.isConnected) return; // Inzwischen ist etwas anderes offen. Sonst spielte es unsichtbar.
+  const spieler = el(art, { src: weg, controls: true, playsinline: "", preload: "metadata", poster });
+  const los = () => spieler.play().catch(() => {}); // Manche Browser wollen noch einen Tipp.
+  let lief = false;
+  let neu = false;
+  let zuletzt = -Infinity;
+  spieler.addEventListener("loadedmetadata", () => { lief = true; });
+  spieler.addEventListener("error", async () => {
+    const [stelle, spielte] = [spieler.currentTime, !spieler.paused];
+    // War nur die Verbindung weg, geht es mit derselben Adresse weiter -- aber nicht immer wieder.
+    // Eine beschaedigte Stelle (3) bleibt beschaedigt.
+    const nochmal = lief && spieler.error?.code !== 3 && performance.now() - zuletzt > 60_000;
+    // Geht auch eine neue Adresse nicht, hilft keine weitere.
+    const darf = lief || !neu;
+    lief = false;
+    zuletzt = performance.now();
+    let gute = "";
+    let grund = null;
+    try {
+      if (stroemt) gute = await gehtNoch(weg, darf && erneuern);
+    } catch (fehler) {
+      grund = fehler;
+    }
+    if (!spieler.isConnected) return;
+    neu = gute !== weg;
+    if (!gute || !(neu || nochmal)) {
+      kaputt(grund);
+      return;
+    }
+    weg = gute;
+    spieler.src = weg;
+    spieler.currentTime = stelle;
+    if (spielte) los();
+  });
+  feld.replaceChildren(spieler);
+  los();
+}
+
 // -- Fenster --------------------------------------------------------------------------------------
 
 /** Rueckfragen und die Anmeldung. Sie stehen nicht im Verlauf des Browsers. */

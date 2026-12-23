@@ -2,8 +2,9 @@
 // hinter dem # der Adresse: Der Browser schickt sie nie von selbst mit, nur diese Seite fragt damit
 // nach den Dateien.
 
-import { $, anfragen, bild, dateienText, el, groesse, knopf, kopfzeile, ladenVon, oeffnen, rufen,
-  rund, schliessen, tageBis, torStellen, torVerbinden, zahlwort } from "/gemeinsam.js";
+import { $, abspielen, anfragen, bild, dateienText, el, groesse, knopf, kopfzeile, ladenVon,
+  loslassen, oeffnen, rufen, rund, schliessen, tageBis, torStellen, torVerbinden, zahlwort }
+  from "/gemeinsam.js";
 
 /** So viel von einer Textdatei zeigt die Seite. */
 const ANFANG = 300_000;
@@ -13,7 +14,7 @@ let marke = "";
 let ausweis = "";
 /** Nummer der Datei -> der letzte Abruf. Ansehen und einmal Herunterladen zaehlen zusammen einmal. */
 const abrufe = new Map();
-/** Nummer der Datei -> was schon zu sehen war. Beim zweiten Mal laedt nichts neu. */
+/** Nummer der Datei -> Bild oder Text, der schon zu sehen war. Beim zweiten Mal laedt nichts neu. */
 const gezeigt = new Map();
 
 function sagen(titel, text = "") {
@@ -145,15 +146,14 @@ async function ansehen(d) {
     el("footer", {}, ladeKnopf("Herunterladen", [d])));
   oeffnen($("blatt"));
   try {
-    let inhalt = gezeigt.get(d.nr);
-    if (!inhalt) {
-      inhalt = d.ansehen ? await ARTEN[d.ansehen]((await abruf(d)).ansehen, d)
-        : mitText(el("img", { src: vorschau(d), alt: d.name }),
-          "Das ist nur eine kleine Vorschau. Lade die Datei herunter, dann siehst du sie ganz.");
-      // Der Knopf fuer eine PDF entsteht jedes Mal neu: Seine Adresse laeuft irgendwann ab.
-      if (d.ansehen !== "pdf") gezeigt.set(d.nr, inhalt);
+    const da = gezeigt.get(d.nr);
+    if (da?.complete === false) feld.append(da); // Das Bild laedt noch.
+    else if (da) feld.replaceChildren(da);
+    else if (d.ansehen) await ARTEN[d.ansehen](feld, d, (await abruf(d)).ansehen);
+    else {
+      feld.replaceChildren(mitText(el("img", { src: vorschau(d), alt: d.name }),
+        "Das ist nur eine kleine Vorschau. Lade die Datei herunter, dann siehst du sie ganz."));
     }
-    feld.replaceChildren(inhalt);
   } catch (fehler) {
     if (feld.isConnected) scheitern(fehler);
   }
@@ -162,54 +162,46 @@ async function ansehen(d) {
 const mitText = (oben, text) => el("div", { class: "mitte-text" }, oben, el("p", { class: "leise", text }));
 
 /** Kein passendes Format oder keine Verbindung mehr: Herunterladen geht trotzdem. */
-function gehtNicht(d) {
-  return (e) => {
-    gezeigt.delete(d.nr);
-    e.target.replaceWith(mitText(bild(d.art),
-      "Dein Browser kann diese Datei nicht zeigen. Lade sie herunter."));
-  };
-}
+const gehtNicht = (d) => mitText(bild(d.art),
+  "Dein Browser kann diese Datei nicht zeigen. Lade sie herunter.");
 
-const spieler = (art) => (weg, d) => {
-  let lief = false;
-  const s = el(art, { src: weg, controls: true, playsinline: "", preload: "metadata",
-    poster: d.bild ? vorschau(d) : null, onloadedmetadata: () => { lief = true; },
-    onerror: async (e) => {
-      // Ging es schon, ist nur die Adresse am Ende: nach sehr vielen Spruengen oder drei Stunden.
-      // Mit einer neuen geht es an derselben Stelle weiter.
-      const weiter = lief && s.isConnected;
-      const [stelle, spielte] = [s.currentTime, !s.paused];
-      lief = false;
-      try {
-        if (!weiter) throw e;
-        abrufe.delete(d.nr);
-        s.src = (await abruf(d)).ansehen;
-        s.currentTime = stelle;
-        if (spielte) s.play().catch(() => {});
-      } catch {
-        gehtNicht(d)(e);
-      }
-    } });
-  return s;
-};
+const mitSpieler = (feld, d, weg) => abspielen(feld, { art: d.ansehen, weg, groesse: d.groesse,
+  poster: d.bild ? vorschau(d) : null,
+  kaputt: (grund) => (grund ? scheitern(grund) : feld.replaceChildren(gehtNicht(d))),
+  erneuern: async () => {
+    abrufe.delete(d.nr);
+    return (await abruf(d)).ansehen;
+  } });
 
 /** Wie jede Art auf die Seite kommt. HTML und SVG gibt es hier nicht: Die zeigt Drive nie an. */
 const ARTEN = {
-  bild: (weg, d) => el("img", { src: weg, alt: d.name, onerror: gehtNicht(d) }),
-  video: spieler("video"),
-  audio: spieler("audio"),
-  pdf: (weg) => mitText(el("a", { class: "knopf voll", href: weg, target: "_blank",
-    rel: "noopener" }, bild("auf"), "PDF öffnen"), "Sie öffnet sich in einem neuen Tab."),
-  text: async (weg, d) => {
+  video: mitSpieler,
+  audio: mitSpieler,
+  bild(feld, d, weg) {
+    // "Oeffnet ..." bleibt stehen, bis das Bild da ist.
+    const zeigen = (inhalt) => b.parentElement?.replaceChildren(inhalt);
+    const b = el("img", { src: weg, alt: d.name, onload: () => zeigen(b), onerror: () => {
+      gezeigt.delete(d.nr);
+      zeigen(gehtNicht(d));
+    } });
+    gezeigt.set(d.nr, b);
+    feld.append(b);
+  },
+  pdf(feld, d, weg) {
+    feld.replaceChildren(mitText(el("a", { class: "knopf voll", href: weg, target: "_blank",
+      rel: "noopener" }, bild("auf"), "PDF öffnen"), "Sie öffnet sich in einem neuen Tab."));
+  },
+  async text(feld, d, weg) {
     const roh = await anfragen(weg, { headers: { Range: "bytes=0-" + (ANFANG - 1) } },
       (antwort) => antwort.arrayBuffer());
     const text = entziffern(new Uint8Array(roh));
-    if (text.includes("\0")) {
-      return mitText(bild(d.art), "Darin steht kein lesbarer Text. Lade die Datei herunter.");
-    }
-    return el("div", { class: "reintext" }, el("pre", { text }), d.groesse > ANFANG
-      ? el("p", { class: "leise", text: "Das ist nur der Anfang. Lade die Datei herunter, dann hast du alles." })
-      : null);
+    const inhalt = text.includes("\0")
+      ? mitText(bild(d.art), "Darin steht kein lesbarer Text. Lade die Datei herunter.")
+      : el("div", { class: "reintext" }, el("pre", { text }), d.groesse > ANFANG ? el("p",
+        { class: "leise", text: "Das ist nur der Anfang. Lade die Datei herunter, dann hast du alles." })
+        : null);
+    gezeigt.set(d.nr, inhalt);
+    feld.replaceChildren(inhalt);
   },
 };
 
@@ -225,8 +217,9 @@ function entziffern(roh) {
 }
 
 $("blatt").addEventListener("close", () => {
-  // Was nicht mehr auf der Seite ist, spielt auch nicht weiter.
-  if (!$("blatt").open) $("blatt").replaceChildren();
+  if ($("blatt").open) return;
+  $("blatt").replaceChildren(); // Was nicht mehr auf der Seite ist, spielt auch nicht weiter.
+  loslassen();
 });
 
 // -- Anmelden, wer mag ----------------------------------------------------------------------------

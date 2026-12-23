@@ -162,6 +162,13 @@ def test_finishing_twice_keeps_one_file(tablet: Geraet) -> None:
     assert eins["id"] == zwei["id"] and len(tablet.liste()["dateien"]) == 1
 
 
+def test_an_open_tab_from_before_still_works(tablet: Geraet) -> None:
+    """Wer die App beim Wechsel der Fassung offen hat, nutzt weiter das alte app.js. Fehlt darin ein
+    Feld, meldet es bei jedem Upload einen Fehler, obwohl die Datei angekommen ist."""
+    start = tablet.json("POST", "/api/hochladen/start", {"name": "a.txt", "groesse": 3})
+    assert start["geloescht"] == []
+
+
 def test_a_cancelled_upload_leaves_nothing(tablet: Geraet, tmp_path: Path) -> None:
     start = tablet.json("POST", "/api/hochladen/start", {"name": "x.txt", "groesse": 3})
     tablet.ruf("PUT", "/api/hochladen/teil?n=0", roh=b"abc", x_marke=start["marke"])

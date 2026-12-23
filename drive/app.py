@@ -61,6 +61,10 @@ SCHUTZ = [
     ("Strict-Transport-Security", "max-age=31536000"),
 ]
 MAX_JSON = 512 * 1024
+#: So viele Teile bekommt ein Browser beim Abspielen hoechstens je Anfrage. Er fragt nach "allem ab
+#: hier" und bricht beim naechsten Sprung ab. Vercel sagt Python davon aber nichts (das gibt es nur
+#: fuer Node.js): Drive lieferte dann jedes Mal den ganzen Rest, fuer niemanden.
+HAPPEN = 2
 _ID = re.compile(r"[0-9a-f]{24}")
 
 
@@ -368,8 +372,13 @@ def _ausliefern(anfrage: Anfrage, wer: str, kennung: str, datei: dict[str, Any],
                 karte: Callable[[int], None] = lambda menge: None) -> Antwort:
     groesse = int(datei["groesse"])
     # Einen Bereich gibt es nur bei GET (RFC 9110, 14.2).
-    bereich = _bereich(anfrage.kopf("range"), groesse) if anfrage.methode == "GET" else None
+    gefragt = anfrage.kopf("range") if anfrage.methode == "GET" else ""
+    bereich = _bereich(gefragt, groesse)
     von, bis = bereich or (0, groesse - 1)
+    if bereich and zeigen and gefragt.rstrip().endswith("-"):
+        # Weniger zu schicken ist erlaubt (15.3.7), der Browser fragt dann weiter. Nennt er selbst
+        # ein Ende, bekommt er genau das: Safari spielt sonst nicht.
+        bis = min(bis, (von // ablage.TEIL + HAPPEN) * ablage.TEIL - 1)
     einfach = re.sub(r"[^A-Za-z0-9._ -]", "_", datei["name"])
     kopf = [
         ("Content-Type", datei["mime"] if zeigen else "application/octet-stream"),

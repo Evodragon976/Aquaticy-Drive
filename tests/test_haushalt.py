@@ -84,26 +84,62 @@ def _fuellen(geraet: Geraet, uhr: Callable[[float], None], *dateien: tuple[str, 
     return ids
 
 
+def _teile(geraet: Geraet, name: str, mb: int, inhalt: bytes = b"x") -> str:
+    """Laedt alle Teile hoch, meldet die Datei aber noch nicht fertig."""
+    start = geraet.json("POST", "/api/hochladen/start", {"name": name, "groesse": mb * MB})
+    assert geraet.status == 200
+    daten = inhalt.ljust(mb * MB, b"x")
+    for n in range(start["teile"]):
+        geraet.ruf("PUT", f"/api/hochladen/teil?n={n}", x_marke=start["marke"],
+                   roh=daten[n * ablage.TEIL:(n + 1) * ablage.TEIL])
+        assert geraet.status == 200
+    return str(start["marke"])
+
+
 def test_a_full_shared_storage_costs_only_the_own_oldest_files(
         tablet: Geraet, fremd: Geraet, eng: Callable[[float], None]) -> None:
     """Jedes Konto darf 1000 MB belegen, aber mehr gibt es auch fuer alle zusammen nicht. Bei 80 %
     kaeme es dann nie an. Also machen vorher die eigenen aeltesten Dateien Platz."""
     ids = _fuellen(tablet, eng, ("stern.bin", 5), ("alt.bin", 10), ("mittel.bin", 10))
-    start = tablet.json("POST", "/api/hochladen/start", {"name": "neu.bin", "groesse": 15 * MB})
-    assert start["geloescht"] == ["alt.bin"], "nur so viele wie noetig"
+    marke = _teile(tablet, "neu.bin", 15)
+    assert "alt.bin" in _namen(tablet), "noch ist die neue nicht da"
+    ende = tablet.json("POST", "/api/hochladen/fertig", {"marke": marke})
+    assert tablet.status == 200 and ende["geloescht"] == ["alt.bin"], "nur so viele wie noetig"
+    assert _namen(tablet) == {"stern.bin", "mittel.bin", "neu.bin"}
     protokoll = tablet.liste()["protokoll"]
     assert [(p["name"], p["grund"]) for p in protokoll] == [("alt.bin", "eng")]
     assert not [p for p, _ in speicher.holen().auflisten("") if ids[1] in p], "wirklich geloescht"
-    for n in range(start["teile"]):
-        tablet.ruf("PUT", f"/api/hochladen/teil?n={n}", x_marke=start["marke"],
-                   roh=b"x" * min(ablage.TEIL, 15 * MB - n * ablage.TEIL))
-    ende = tablet.json("POST", "/api/hochladen/fertig", {"marke": start["marke"]})
-    assert tablet.status == 200 and ende["geloescht"] == []
-    assert _namen(tablet) == {"stern.bin", "mittel.bin", "neu.bin"}
     konten = haushalt.laden()[0]["konten"]
     assert konten[fremd.wer]["platz"] == 60 * MB
     assert sum(k["platz"] for k in konten.values()) <= 93 * MB
     assert tablet.liste()["speicher"]["frei"] == 33 * MB, "so viel haben die anderen uebrig"
+
+
+def test_the_new_file_stays_even_if_a_clock_is_wrong(
+        tablet: Geraet, eng: Callable[[float], None]) -> None:
+    """Die Uhren der Server gehen nicht genau gleich. Sonst gaelte die neue Datei als aelteste."""
+    _fuellen(tablet, eng, ("erste.bin", 1), ("alt.bin", 10))
+    eng(0.5)
+    ende = tablet.json("POST", "/api/hochladen/fertig", {"marke": _teile(tablet, "neu.bin", 30)})
+    assert tablet.status == 200 and ende["geloescht"] == ["erste.bin", "alt.bin"]
+    assert _namen(tablet) == {"neu.bin"}
+
+
+@pytest.mark.parametrize("wie", ["abgebrochen", "netz weg", "virus"])
+def test_an_upload_that_fails_never_costs_a_file(
+        tablet: Geraet, eng: Callable[[float], None], wie: str) -> None:
+    """Der Speicher ist voll, die neue Datei brauchte Platz -- aber sie kommt nie an."""
+    _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 10))
+    for _ in range(2):
+        marke = _teile(tablet, "rechnung.pdf.exe" if wie == "virus" else "neu.bin", 15,
+                       b"MZ" if wie == "virus" else b"x")
+        if wie == "abgebrochen":
+            tablet.json("POST", "/api/hochladen/abbruch", {"marke": marke})
+            assert tablet.status == 200
+        if wie == "virus":
+            tablet.json("POST", "/api/hochladen/fertig", {"marke": marke})
+            assert tablet.status == 422
+    assert _namen(tablet) == {"alt.bin", "mittel.bin"} and not tablet.liste()["protokoll"]
 
 
 @pytest.mark.parametrize("grund", ["favoriten", "laeuft", "verbrauch"])
@@ -128,50 +164,15 @@ def test_a_refused_upload_never_costs_a_file(
     assert zugesagt() == platz, "abgelehnt heisst auch: Es bleibt Platz fuer andere"
 
 
-def test_trying_again_costs_no_more_files(
+def test_a_star_set_during_the_upload_still_counts(
         tablet: Geraet, eng: Callable[[float], None]) -> None:
-    """Am Handy reisst das Netz ab, und man tippt noch einmal. Der gescheiterte Versuch belegt
-    nichts -- er darf keine weiteren alten Dateien kosten."""
-    _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 10))
-    neue = {"name": "neu.bin", "groesse": 15 * MB}
-    assert tablet.json("POST", "/api/hochladen/start", neue)["geloescht"] == ["alt.bin"]
-    assert tablet.json("POST", "/api/hochladen/start", neue)["geloescht"] == []
-    for _ in range(3):  # Irgendwann heisst es warten. Aber es kostet nie noch eine Datei.
-        tablet.json("POST", "/api/hochladen/start", neue)
-        assert tablet.status == 507 and _namen(tablet) == {"mittel.bin"}
-
-
-def test_two_different_files_at_once_need_more_room(
-        tablet: Geraet, eng: Callable[[float], None]) -> None:
-    _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 10))
-    for name, weg in (("eins.bin", "alt.bin"), ("zwei.bin", "mittel.bin")):
-        start = tablet.json("POST", "/api/hochladen/start", {"name": name, "groesse": 15 * MB})
-        assert start["geloescht"] == [weg]
-
-
-def test_a_star_set_in_the_meantime_still_counts(
-        tablet: Geraet, eng: Callable[[float], None], monkeypatch: pytest.MonkeyPatch) -> None:
-    """Zwischen Pruefen und Loeschen markiert ein anderes Geraet die alte Datei."""
+    """Am Anfang haette es gereicht. Dann markiert ein anderes Geraet die alte Datei."""
     ids = _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 1))
-    echt = ablage._platz_schaffen
-
-    def dazwischen(wer: str, hoechstens: int) -> list[str]:
-        ablage.favorit(wer, ids[:1], True)
-        return echt(wer, hoechstens)
-    monkeypatch.setattr(ablage, "_platz_schaffen", dazwischen)
-    antwort = tablet.json("POST", "/api/hochladen/start", {"name": "neu.bin", "groesse": 30 * MB})
+    marke = _teile(tablet, "neu.bin", 30)
+    ablage.favorit(tablet.wer, ids[:1], True)
+    antwort = tablet.json("POST", "/api/hochladen/fertig", {"marke": marke})
     assert tablet.status == 507 and "gemeinsame Speicher" in antwort["fehler"]
     assert _namen(tablet) == {"alt.bin", "mittel.bin"}, "ganz oder gar nicht"
-
-
-def _beginnen(geraet: Geraet, name: str, mb: int) -> str:
-    """Laedt alle Teile hoch, meldet die Datei aber noch nicht fertig."""
-    start = geraet.json("POST", "/api/hochladen/start", {"name": name, "groesse": mb * MB})
-    assert geraet.status == 200 and start["geloescht"] == []
-    for n in range(start["teile"]):
-        geraet.ruf("PUT", f"/api/hochladen/teil?n={n}", x_marke=start["marke"],
-                   roh=b"x" * min(ablage.TEIL, mb * MB - n * ablage.TEIL))
-    return str(start["marke"])
 
 
 def test_two_uploads_over_two_servers_both_arrive(
@@ -180,7 +181,7 @@ def test_two_uploads_over_two_servers_both_arrive(
     _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 1))
     marken = []
     for name in ("eins.bin", "zwei.bin"):
-        marken.append(_beginnen(tablet, name, 12))
+        marken.append(_teile(tablet, name, 12))
         ablage._OFFEN.clear()
     enden = [tablet.json("POST", "/api/hochladen/fertig", {"marke": m}) for m in marken]
     assert [e["geloescht"] for e in enden] == [[], ["alt.bin"]]
@@ -192,7 +193,7 @@ def test_an_upload_over_night_still_finds_room(
     """Nachts gibt der Haushalt zurueck, was noch niemand belegt hat. Dann nimmt es Kim."""
     _fuellen(tablet, eng, ("alt.bin", 10), ("mittel.bin", 1))
     eng(11.5 * 60)
-    marke = _beginnen(tablet, "neu.bin", 20)
+    marke = _teile(tablet, "neu.bin", 20)
     eng(15.5 * 60)
     _cron(tablet)
     assert haushalt.laden()[0]["konten"][tablet.wer]["platz"] == 20 * MB

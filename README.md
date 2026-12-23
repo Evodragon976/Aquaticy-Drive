@@ -34,8 +34,11 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 - Hinter einem Link zeigt der Browser Bilder, Videos, Musik, PDF und reinen Text. Word, Excel und
   alles andere lädt man herunter.
 - Ansehen und einmal Herunterladen zählen beim Link zusammen einmal.
+- Auf iPhone, iPad und in Safari lädt ein Video erst ganz und spielt dann. In anderen Browsern
+  geht es sofort los, nur kleine Dateien laden auch dort zuerst.
 - Den Speicher teilen sich alle Konten. Ist er voll, löscht Drive für deine neue Datei deine eigenen
-  ältesten Dateien, nie die von anderen. Dateien mit Stern bleiben.
+  ältesten Dateien, nie die von anderen. Das passiert erst, wenn die neue geprüft und angekommen
+  ist. Dateien mit Stern bleiben.
 - Ein vergessenes Passwort lässt sich **nicht zurücksetzen**.
 - Gelöscht ist gelöscht: Es gibt keinen Papierkorb.
 
@@ -67,9 +70,11 @@ Lesezugriffen und 7 GB Daten. Was das heißt:
 | Ein Foto (3 MB) hochladen | 3 Schreibzugriffe, rund 6 MB |
 | Ein Video (100 MB) hochladen | rund 30 Schreibzugriffe, 300 MB |
 | Eine Datei ansehen oder herunterladen | das Doppelte ihrer Größe |
+| Eine Datei über einen Link öffnen | dazu 1 Schreibzugriff |
 
 Zusammen reicht das in 30 Tagen für rund 450 Fotos. Oder für rund 14 Videos mit 100 MB, die einmal
-hoch und einmal herunter wandern. Ist alles aufgebraucht, nennt Drive den Tag, an dem es
+hoch und einmal herunter wandern. Links für viele Leute kosten am meisten: Öffnen 45 Leute je 20
+Fotos, sind das schon 900 Schreibzugriffe. Ist alles aufgebraucht, nennt Drive den Tag, an dem es
 weitergeht. Seine Dateien sieht man immer, und löschen geht auch dann noch.
 
 Die 930 MB gelten für alle Konten zusammen. Ein einziges Konto kann sie füllen, dann bleibt für
@@ -114,7 +119,8 @@ python tools/start.py
 ```
 
 Die Ausgabe nennt die Adresse. Die Dateien liegen dann im Ordner `daten`. ClamAV läuft hier nicht
-mit, es prüft nur Ai-guard.
+mit, es prüft nur Ai-guard. Nimm dafür Chrome, Edge oder Firefox: Ohne https merkt sich Safari die
+Anmeldung nicht. Auf Vercel ist das egal, dort läuft alles über https.
 
 ## Lizenz
 

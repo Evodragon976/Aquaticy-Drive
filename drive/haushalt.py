@@ -316,8 +316,8 @@ def reservieren(wer: str, platz: int, bedarf: Verbrauch, *, notfalls: int | None
     """Sichert dem Konto Platz und Verbrauch zu. Returns: was ihm jetzt zusteht.
 
     *bedarf*: alles, was es im laufenden Abschnitt verbraucht hat und gleich verbrauchen will.
-    *notfalls*: So wenig Platz reicht zur Not, weil es dafuer eigene alte Dateien loescht. Dann
-    steht ihm vielleicht weniger zu als *platz*.
+    *notfalls*: So wenig Platz reicht zur Not, weil es sonst eigene alte Dateien loescht. Dann steht
+    ihm vielleicht weniger zu als *platz*.
     """
     bis, text, art, menge = _AUS.get((wer, reserve), (0.0, "", 0, 0))
     if time.monotonic() < bis and bedarf[art] >= menge:

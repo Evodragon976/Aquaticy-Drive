@@ -1,8 +1,8 @@
 // Aquaticy Drive im Browser: Dateien, Hochladen, Zusammenfassen, Links und Einstellungen.
 
-import { $, SVG, bild, dateienText, el, fensterZu, groesse, knopf, kopfzeile, ladenVon, merken,
-  oeffnen, rufen, rund, schliessen, tag, tageBis, torStellen, torVerbinden, zahlwort }
-  from "/gemeinsam.js";
+import { $, SVG, abspielen, bild, dateienText, el, fensterZu, groesse, knopf, kopfzeile, ladenVon,
+  loslassen, merken, oeffnen, rufen, rund, schliessen, tag, tageBis, torStellen, torVerbinden,
+  zahlwort } from "/gemeinsam.js";
 
 const ARTEN = [["bild", "Bilder"], ["video", "Videos"], ["dokument", "Dokumente"],
   ["audio", "Audio"], ["andere", "Andere"]];
@@ -392,6 +392,7 @@ $("blatt").addEventListener("close", () => {
   offen = "";
   // Sonst spielt ein Video hinter dem geschlossenen Fenster weiter.
   $("blatt").replaceChildren();
+  loslassen();
 });
 $("frage").addEventListener("close", () => {
   if (!$("frage").open) $("frage").replaceChildren();
@@ -568,8 +569,7 @@ function dateiOeffnen(id) {
     gross.append(el("img", { src: d.groesse < 15e6 || !d.vorschau ? quelle : "/api/vorschau/" + id,
       alt: d.name, onerror: (e) => e.target.replaceWith(bild(d.art)) }));
   } else if (zeigbar && /^(video|audio)\//.test(d.mime)) {
-    gross.append(el(d.mime.slice(0, 5), { src: quelle, controls: true, preload: "metadata",
-      playsinline: "", poster: d.vorschau ? "/api/vorschau/" + id : null }));
+    gross.append(...startbild(d, gross, quelle));
   } else if (d.vorschau) {
     gross.append(el("img", { src: "/api/vorschau/" + id, alt: "" }));
   } else {
@@ -598,6 +598,18 @@ function dateiOeffnen(id) {
         knopf("muell", "Löschen", () => loeschenFragen([id]), "rot"))));
   oeffnen($("blatt"));
   $("blatt").scrollTop = 0;
+}
+
+/** Video und Ton laden erst, wenn jemand sie abspielt. Nur nachsehen kostet dann nichts. */
+function startbild(d, feld, weg) {
+  const poster = d.vorschau ? "/api/vorschau/" + d.id : null;
+  const kaputt = (grund) => feld.replaceChildren(el("p", { class: "leise satz", text: grund?.message
+    || "Dein Browser kann diese Datei nicht abspielen. Lade sie herunter." }));
+  const k = rund("spielen", "Abspielen", () => abspielen(feld, { art: d.mime.slice(0, 5), weg,
+    groesse: d.groesse, poster, kaputt,
+  }).catch((fehler) => { if (feld.isConnected) kaputt(fehler); }));
+  k.classList.add("start");
+  return poster ? [el("img", { src: poster, alt: "" }), k] : [k];
 }
 
 const datum = (iso) => new Date(iso + "T12:00:00").toLocaleDateString("de",
@@ -981,7 +993,7 @@ async function einerHoch(u) {
     u.knopf.hidden = true;
     const ende = await fertigMelden(marke, await kleines);
     marke = "";
-    const weg = start.geloescht.length + ende.geloescht.length;
+    const weg = ende.geloescht.length;
     uploadEnde(u, "gut", weg ? "Fertig. Platz gemacht: " + dateienText(weg) + " gelöscht"
       : "Fertig und geprüft");
   } catch (fehler) {

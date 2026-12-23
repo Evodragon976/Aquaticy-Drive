@@ -224,6 +224,10 @@ dialog::backdrop { background: rgba(8, 20, 30, .5); }
 .gross { border-radius: var(--rund); background: var(--mulde); overflow: hidden; display: grid; place-items: center; min-height: 150px; }
 .gross img, .gross video { display: block; max-width: 100%; max-height: 46dvh; }
 .gross audio { width: calc(100% - 32px); }
+.gross > * { grid-area: 1 / 1; }
+.gross .start { width: 68px; height: 68px; border: 2px solid rgba(255, 255, 255, .9); border-radius: 50%; background: var(--blau); color: var(--auf-blau); box-shadow: var(--schatten); }
+.gross .start svg { width: 30px; height: 30px; fill: currentColor; }
+.gross .satz { padding: 16px; text-align: center; }
 .gross > svg { width: 56px; height: 56px; stroke-width: 1.1; color: var(--blau-text); }
 .taten { display: flex; flex-wrap: wrap; gap: 8px; }
 .taten .voll { flex: 1; }
@@ -295,7 +299,7 @@ th { background: var(--mulde); font-weight: 620; }
   .pegel .schild { left: 7px; right: 7px; bottom: 7px; padding: 5px 10px; }
   .zeile-titel { margin: 16px 0 10px; gap: 4px; }
   .zeile-titel h1 { font-size: 1.15rem; }
-  .werkzeuge select { max-width: 90px; margin: 0; }
+  .werkzeuge select { max-width: 96px; margin: 0; }
   .werkzeuge .rund { width: 40px; }
   .ordner { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
   .dateien.liste { margin: 0 -16px; border-radius: 0; border-left: 0; border-right: 0; }
@@ -355,6 +359,7 @@ th { background: var(--mulde); font-weight: 620; }
 .blatt.ganz { width: 100vw; background: var(--grund); }
 .blatt.ganz[open] { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); overflow: hidden; }
 .schau { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; min-height: 0; overflow: auto; padding: 16px; }
+.schau > * { grid-area: 1 / 1; }
 .schau img, .schau video { display: block; max-width: 100%; max-height: 100%; border-radius: var(--klein); }
 .schau audio { width: min(560px, 100%); }
 .mitte-text { display: grid; justify-items: center; align-content: center; gap: 16px; max-height: 100%; min-height: 0; text-align: center; }

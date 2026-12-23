@@ -5,6 +5,7 @@ Braucht Playwright und Chromium. Fehlt eins davon, werden diese Tests uebersprun
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import re
@@ -19,6 +20,8 @@ from wsgiref.simple_server import make_server
 
 import pytest
 
+from drive import ablage, links
+from drive.gemeinsam import Fehler
 from tests.conftest import PASSWORT, Geraet
 
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -130,6 +133,22 @@ def test_from_tablet_to_phone(geraete: tuple[Seite, Seite], tmp_path: Path) -> N
     assert warten.value.suggested_filename == "daten.bin"
     assert (tmp_path / "da.bin").read_bytes() == gross
     handy.passt()
+
+
+def test_the_sorting_can_be_read_on_a_phone(geraete: tuple[Seite, Seite]) -> None:
+    """Dort stand nur „Neue…“."""
+    handy = geraete[1].s
+    for breite in (320, 390):
+        handy.set_viewport_size({"width": breite, "height": 700})
+        fehlt = handy.locator("#sortieren").evaluate("""(f) => {
+          const c = getComputedStyle(f);
+          const stift = document.createElement("canvas").getContext("2d");
+          stift.font = c.font;
+          const platz = f.clientWidth - parseFloat(c.paddingLeft) - parseFloat(c.paddingRight);
+          return [...f.options].filter((o) => stift.measureText(o.text).width > platz)
+            .map((o) => o.text); }""")
+        assert fehlt == []
+        geraete[1].passt()
 
 
 def test_new_files_appear_by_themselves(geraete: tuple[Seite, Seite]) -> None:
@@ -432,13 +451,14 @@ FILM = """async () => {
 }"""
 
 
-def _ton() -> bytes:
+def _ton(sekunden: int = 1) -> bytes:
+    """16.000 Byte je Sekunde."""
     aus = io.BytesIO()
     with wave.open(aus, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(8000)
-        w.writeframes(b"\x00\x10" * 8000)
+        w.writeframes(b"\x00\x10" * 8000 * sekunden)
     return aus.getvalue()
 
 
@@ -466,10 +486,10 @@ def gast(browser: Any, adresse: str) -> Iterator[Any]:
         g.ende()
 
 
-def _ansehen(g: Seite, name: str, was: str) -> Any:
+def _ansehen(g: Seite, name: str, was: str, bis: str = "visible") -> Any:
     g.s.locator(".datei", has_text=name).locator("button.haupt").click()
     feld = g.s.locator(f"#blatt .schau {was}")
-    feld.wait_for()
+    feld.wait_for(state=bis)
     return feld
 
 
@@ -536,9 +556,7 @@ def test_look_at_everything_without_an_account(browser: Any, adresse: str, gast:
     s.locator("#alle").get_by_role("button", name="Alle herunterladen").wait_for()
 
     # Fuenf Dateien angesehen, eine davon auch geladen: Das sind fuenf von sechs Abrufen.
-    jo = Geraet()
-    jo.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
-    assert jo.liste()["links"][0]["zahl"] == 5
+    assert _abrufe() == 5
     zweiter = gast(link).s
     zweiter.locator(".datei", has_text="Foto.png").wait_for()
     with s.expect_download():
@@ -553,20 +571,15 @@ def test_look_at_everything_without_an_account(browser: Any, adresse: str, gast:
 def test_every_download_counts_but_a_double_tap_does_not(gast: Any) -> None:
     link = _link(("a.txt", b"hallo"), ("b.txt", b"hallo"), mal=5)
     s = gast(link).s
-    jo = Geraet()
-    jo.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
-
-    def zahl() -> int:
-        return int(jo.liste()["links"][0]["zahl"])
     laden = s.get_by_role("button", name="„a.txt“ herunterladen")
     with s.expect_download():
         laden.dblclick()
     s.wait_for_timeout(300)
-    assert zahl() <= 2
-    vorher = zahl()
+    vorher = _abrufe()
+    assert vorher <= 2
     with s.expect_download():
         laden.click()
-    assert zahl() == vorher + 1, "jeder weitere Download zaehlt"
+    assert _abrufe() == vorher + 1, "jeder weitere Download zaehlt"
 
 
 def test_texts_in_every_alphabet(gast: Any) -> None:
@@ -584,8 +597,33 @@ def test_texts_in_every_alphabet(gast: Any) -> None:
     assert "kein lesbarer Text" in hinweis.text_content()
 
 
+def test_a_slow_photo_says_that_it_is_loading(gast: Any) -> None:
+    g = gast(_link(("Foto.png", _bild()), ("a.txt", b"hallo")))
+    wartet: list[Any] = []
+    g.s.route("**/ansehen/**", lambda r: wartet.append(r))
+    for mal in range(2):  # Zu und wieder auf: Es laedt weiter und erscheint im neuen Fenster.
+        if mal:
+            g.s.keyboard.press("Escape")
+        foto = _ansehen(g, "Foto.png", "img", "attached")
+        hinweis = g.s.locator("#blatt .arbeitet", has_text="Öffnet")
+        assert hinweis.is_visible()
+        for teil in (hinweis, foto):  # Das Bild waechst ueber den Hinweis.
+            assert teil.evaluate("(x) => getComputedStyle(x).gridArea").startswith("1 / 1")
+    assert len(wartet) == 1
+    wartet[0].continue_()
+    assert foto.evaluate("b => b.decode().then(() => b.naturalWidth)") == 512
+    hinweis.wait_for(state="detached")
+    assert foto.is_visible()
+    g.s.keyboard.press("Escape")
+    g.s.unroute_all()
+    _ansehen(g, "a.txt", "pre")
+    g.s.keyboard.press("Escape")
+    assert _ansehen(g, "Foto.png", "img").is_visible()
+    assert g.s.locator("#blatt .arbeitet").count() == 0
+
+
 def test_what_the_browser_cannot_show(gast: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fotos vom iPhone (HEIC) kennt kaum ein Browser. Und manches Video ist einfach kaputt."""
+    """Fotos vom iPhone (HEIC) kennt kaum ein Browser. Und manche Datei ist einfach kaputt."""
     import base64
 
     from PIL import Image
@@ -602,31 +640,320 @@ def test_what_the_browser_cannot_show(gast: Any, monkeypatch: pytest.MonkeyPatch
     assert not [u for u in g.anfragen if "/holen" in u], "die Vorschau kostet keinen Abruf"
 
     film = b"\x00\x00\x00\x18ftypisom" + b"x" * 5000
-    kaputt = gast(_link(("Film.mp4", film), name="Kim"))
-    kaputt.s.get_by_role("button", name="Ansehen").click()
-    kaputt.s.locator("#blatt", has_text="Dein Browser kann diese Datei nicht zeigen").wait_for()
-    with kaputt.s.expect_download() as warten:
-        kaputt.s.locator("#blatt").get_by_role("button", name="Herunterladen").click()
-    assert Path(warten.value.path()).read_bytes() == film, "ohne einen zweiten Abruf"
+    foto = b"\x89PNG\r\n\x1a\n" + b"x" * 5000
+    for wer, name, inhalt in (("Kim", "Film.mp4", film), ("Mia", "Foto.png", foto)):
+        kaputt = gast(_link((name, inhalt), name=wer))
+        kaputt.s.get_by_role("button", name="Ansehen").click()
+        kaputt.s.locator("#blatt", has_text="Browser kann diese Datei nicht zeigen").wait_for()
+        with kaputt.s.expect_download() as warten:
+            kaputt.s.locator("#blatt").get_by_role("button", name="Herunterladen").click()
+        assert Path(warten.value.path()).read_bytes() == inhalt, "ohne einen zweiten Abruf"
 
 
-def test_after_very_many_jumps_it_simply_goes_on(gast: Any,
-                                                 monkeypatch: pytest.MonkeyPatch) -> None:
-    """Die Adresse zum Ansehen hat ihre Menge. Ist sie aufgebraucht, holt die Seite eine neue."""
-    monkeypatch.setattr("drive.links.MAL", (2,))
-    g = gast(_link(("Ton.wav", _ton()), mal=2))
+LANG = 700  # Sekunden, rund 11 MB: So etwas laedt Chrome in Happen.
+WARTEN = "new Promise((f) => setTimeout(f, 20))"
+
+
+def _jo() -> Geraet:
+    jo = Geraet()
+    jo.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
+    return jo
+
+
+def _abrufe() -> int:
+    return int(_jo().liste()["links"][0]["zahl"])
+
+
+def test_a_long_recording_comes_in_portions(gast: Any) -> None:
+    """Der Server schickt nur 8 MB auf einmal. Der Browser muss von selbst weiterfragen."""
+    g = gast(_link(("Ton.wav", _ton(LANG))))
+    bereiche: list[str] = []
+    g.s.on("request", lambda r: bereiche.append(r.headers.get("range", ""))
+           if "/ansehen/" in r.url else None)
     g.s.get_by_role("button", name="Anhören").click()
     ton = g.s.locator("#blatt audio")
     ton.wait_for()
-    am_ende = """async (v) => { const alt = v.src; v.muted = v.loop = true; await v.play();
-      while (v.currentTime < 0.2) await new Promise((f) => setTimeout(f, 20));
-      const stelle = v.currentTime; v.dispatchEvent(new Event("error"));
-      for (let i = 0; i < 100 && (v.src === alt || v.paused || v.readyState < 3); i++) await new
-        Promise((f) => setTimeout(f, 20));
-      return [v.src !== alt, !v.paused, v.currentTime >= stelle - 0.05, v.isConnected]; }"""
-    assert ton.evaluate(am_ende) == [True] * 4
-    ton.evaluate("(v) => v.dispatchEvent(new Event('error'))")  # jetzt sind beide Abrufe weg
+    grenze = 8 * 1024 * 1024 / 16_000  # hier hoert die erste Antwort auf
+    weiter = ton.evaluate(f"""async (v) => {{ v.muted = true; v.currentTime = {grenze - 1};
+      v.playbackRate = 8; await v.play();
+      for (let i = 0; i < 200 && v.currentTime < {grenze + 1}; i++) await {WARTEN};
+      return [v.currentTime >= {grenze + 1}, v.error, v.isConnected]; }}""")
+    assert weiter == [True, None, True]
+    assert len(bereiche) >= 2 and all(re.fullmatch(r"bytes=\d+-", b) for b in bereiche)
+    assert _abrufe() == 1
+
+
+def _aufbrauchen() -> None:
+    """Als haette jemand die Menge aller Adressen von bisher verbraucht."""
+    links._GEHOLT.update(dict.fromkeys(links._GEHOLT, 10 ** 12))
+
+
+SPRINGEN = f"""async (v, wo) => {{ v.muted = true; await v.play(); v.currentTime = wo;
+  for (let i = 0; i < 250 && v.isConnected && (v.error || v.seeking || v.paused
+    || v.readyState < 3 || v.currentTime < wo); i++) await {WARTEN};
+  return [v.isConnected && !v.paused, v.error, v.currentTime >= wo, v.src]; }}"""
+
+
+def test_a_worn_out_address_is_renewed_while_playing(gast: Any) -> None:
+    """Nach sehr vielen Spruengen ist die Menge weg. Es geht an derselben Stelle weiter."""
+    g = gast(_link(("Ton.wav", _ton(LANG)), mal=5))
+    g.s.get_by_role("button", name="Anhören").click()
+    ton = g.s.locator("#blatt audio")
+    ton.wait_for()
+    *gut, adresse = ton.evaluate(SPRINGEN, 1)
+    assert gut == [True, None, True]
+    _aufbrauchen()
+    *gut, neue = ton.evaluate(SPRINGEN, 650)  # Das hat Chrome noch nicht geladen.
+    assert gut == [True, None, True] and neue != adresse and _abrufe() == 2
+    for _ in range(3):  # Inzwischen holen andere den Rest.
+        Geraet().json("POST", "/api/geteilt/holen", {"marke": g.s.url.split("#")[1], "nr": 0})
+    _aufbrauchen()
+    ton.evaluate("(v) => { v.currentTime = 560; }")
+    g.s.locator("#fehler", has_text="Dieser Link ist aufgebraucht").wait_for()
+    assert g.s.locator("#blatt").is_hidden()
+
+
+@pytest.mark.parametrize("sekunden", [1, LANG])
+def test_an_address_worn_out_from_the_start_is_renewed(
+        gast: Any, monkeypatch: pytest.MonkeyPatch, sekunden: int) -> None:
+    """Wer dieselbe Datei spaeter noch einmal oeffnet, kommt mit einer aufgebrauchten Adresse."""
+    karten: list[str] = []
+    echt = links.geholt
+
+    def geholt(zweck: str, karte: str, menge: int, groesse: int) -> None:
+        karten.append(karte)
+        echt(zweck, karte, 10 ** 12 if karte == karten[0] else menge, groesse)
+    monkeypatch.setattr(links, "geholt", geholt)
+    g = gast(_link(("Ton.wav", _ton(sekunden)), mal=5))
+    assert _ansehen(g, "Ton.wav", "audio").evaluate(SPRINGEN, 0.1)[:3] == [True, None, True]
+    assert len(set(karten)) == 2 and _abrufe() == 2
+
+
+@pytest.mark.parametrize("sekunden", [1, LANG])
+def test_a_new_address_that_fails_too_is_the_last(
+        gast: Any, monkeypatch: pytest.MonkeyPatch, sekunden: int) -> None:
+    """Sonst holte die Seite immer weiter neue Adressen, bis der Link aufgebraucht ist."""
+    def geholt(*_: Any) -> None:
+        raise Fehler("Diese Adresse ist aufgebraucht.", 410)
+    monkeypatch.setattr(links, "geholt", geholt)
+    g = gast(_link(("Ton.wav", _ton(sekunden)), mal=5))
+    g.s.get_by_role("button", name="Anhören").click()
+    g.s.locator("#fehler", has_text="Diese Adresse ist aufgebraucht").wait_for()
+    assert g.s.locator("#blatt").is_hidden() and _abrufe() == 2
+
+
+@pytest.mark.parametrize("wie", ["abgerissen", "leer"])
+def test_loading_gives_up_after_a_few_tries(gast: Any, wie: str) -> None:
+    g = gast(_link(("Ton.wav", _ton()), mal=5))
+    g.s.clock.install()
+    g.s.reload()
+    versuche: list[Any] = []
+
+    def antworten(route: Any) -> None:
+        versuche.append(route.request)
+        if wie == "leer":
+            route.fulfill(status=206, body=b"")
+        else:
+            route.abort()
+    g.s.route("**/ansehen/**", antworten)
+    g.s.get_by_role("button", name="Anhören").click()
+    g.s.locator("#blatt .arbeitet", has_text="Lädt").wait_for()
+    for _ in range(40):
+        g.s.clock.run_for(500)
+    g.s.locator("#fehler", has_text="Keine Verbindung").wait_for()
+    assert len(versuche) == 4 and _abrufe() == 1
+
+
+def test_a_short_trouble_costs_no_new_fetch(gast: Any) -> None:
+    """Die Adresse geht noch. Dann spielt dieselbe weiter -- aber nicht wieder und wieder."""
+    g = gast(_link(("Ton.wav", _ton(LANG)), mal=5))
+    g.s.get_by_role("button", name="Anhören").click()
+    ton = g.s.locator("#blatt audio")
+    ton.wait_for()
+    adresse = ton.evaluate(SPRINGEN, 1)[3]
+    stoerung = lambda r: r.fulfill(status=502, body="Bad Gateway")  # noqa: E731
+    g.s.route("**/ansehen/**", stoerung, times=1)
+    assert ton.evaluate(SPRINGEN, 650) == [True, None, True, adresse]
+    g.s.route("**/ansehen/**", stoerung, times=1)
+    ton.evaluate("(v) => { v.currentTime = 560; }")
     g.s.locator("#blatt", has_text="Dein Browser kann diese Datei nicht zeigen").wait_for()
+    assert _abrufe() == 1
+
+
+def test_the_reason_is_told_when_nothing_plays(geraete: tuple[Seite, Seite],
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ist die Datenmenge des Monats weg, liegt es nicht am Browser."""
+    s = geraete[1].s
+    _jo().hoch("Ton.wav", _ton(LANG))
+    s.reload()
+    monkeypatch.setattr("drive.haushalt.grenzen", lambda reserve=False: [0, 0, 0])
+    monkeypatch.setattr("drive.ablage._reicht", lambda *_: False)
+    geraete[1].datei("Ton.wav").locator(".haupt").click()
+    s.locator("#blatt").get_by_role("button", name="Abspielen").click()
+    s.locator("#blatt .gross", has_text="30 Tage").wait_for()
+
+
+def test_a_damaged_spot_does_not_ask_for_a_new_address(gast: Any) -> None:
+    g = gast(_link(("Ton.wav", _ton(LANG)), mal=5))
+    g.s.get_by_role("button", name="Anhören").click()
+    ton = g.s.locator("#blatt audio")
+    ton.wait_for()
+    ton.evaluate(f"""async (v) => {{ while (v.readyState < 1) await {WARTEN};
+      Object.defineProperty(v, "error", {{ value: {{ code: 3 }} }});
+      v.dispatchEvent(new Event("error")); }}""")
+    g.s.locator("#blatt", has_text="Dein Browser kann diese Datei nicht zeigen").wait_for()
+    assert _abrufe() == 1
+
+
+def test_a_big_video_nobody_can_play_counts_once(gast: Any) -> None:
+    """Etwa ein Film vom iPhone. Auch beim zweiten Mal liegt es an der Datei, nicht am Link."""
+    g = gast(_link(("Film.mp4", b"\x00\x00\x00\x18ftypisom" + b"x" * 11_000_000), mal=5))
+    g.s.evaluate("""() => { window.versuche = 0;
+      document.addEventListener("loadstart", () => { window.versuche++; }, true); }""")
+    for mal in (1, 2):
+        g.s.get_by_role("button", name="Ansehen").click()
+        g.s.locator("#blatt", has_text="Dein Browser kann diese Datei nicht zeigen").wait_for()
+        assert g.s.evaluate("window.versuche") == mal, "noch einmal laden hilft da nicht"
+        g.s.keyboard.press("Escape")
+        g.s.locator("#blatt").wait_for(state="hidden")
+    assert _abrufe() == 1
+
+
+def test_on_an_iphone_the_file_is_loaded_once(browser: Any, adresse: str) -> None:
+    """Safari bestellt nach jedem Sprung alles bis zum Ende. Dort laedt die Datei darum einmal ganz,
+    Stueck fuer Stueck. Danach kommt keine Anfrage mehr, egal wie oft jemand springt."""
+    ton = _ton(2 * LANG)[:44] + os.urandom(16_000 * 2 * LANG)  # drei Stuecke
+    stueck = 2 * ablage.TEIL
+    link = _link(("Ton.wav", ton), ("a.txt", b"hallo"))
+    g = Seite(browser, "about:blank", 390, 844)
+    g.kontext.add_init_script("""
+      Object.defineProperty(navigator, "vendor", { get: () => "Apple Computer, Inc." });
+      const echt = URL.createObjectURL;
+      URL.createObjectURL = (b) => { window.ganz = b; return echt(b); };""")
+    g.s.goto(adresse + link)
+    bereiche: list[str] = []
+    g.s.on("request", lambda r: bereiche.append(r.headers.get("range", ""))
+           if "/ansehen/" in r.url else None)
+
+    def holprig(route: Any) -> None:
+        """Beim zweiten Stueck reisst die Verbindung ab, einmal sofort und einmal unterwegs."""
+        if len(bereiche) == 2:
+            route.abort()
+        elif len(bereiche) == 3:
+            route.fulfill(status=206, content_type="audio/wav", body=ton[stueck:stueck + 1000])
+        else:
+            route.continue_()
+    g.s.route("**/ansehen/**", holprig)
+    feld = _ansehen(g, "Ton.wav", "audio")
+    zwei = f"bytes={stueck}-{2 * stueck - 1}"
+    assert bereiche == [
+        f"bytes=0-{stueck - 1}", zwei, zwei, f"bytes={stueck + 1000}-{2 * stueck - 1}",
+        f"bytes={2 * stueck}-{len(ton) - 1}"], "nichts doppelt, und weiter, wo es aufhoerte"
+    pruefsumme = g.s.evaluate("""async () => Array.from(new Uint8Array(await crypto.subtle.digest(
+      "SHA-256", await window.ganz.arrayBuffer())))""")
+    assert bytes(pruefsumme) == hashlib.sha256(ton).digest()
+    assert g.s.evaluate("window.ganz.type") == "audio/wav", "ohne Typ spielt Safari nichts"
+    for wo in (1200, 3, 450, 1390, 100):
+        assert feld.evaluate(SPRINGEN, wo)[:3] == [True, None, True]
+    assert len(bereiche) == 5 and _abrufe() == 1
+    g.s.unroute_all(behavior="ignoreErrors")
+    g.ende()
+
+
+def test_closing_the_window_stops_the_loading(browser: Any, adresse: str) -> None:
+    """Vercel merkt den Abbruch nicht. Also darf danach kein weiteres Stueck bestellt werden."""
+    link = _link(("Ton.wav", _ton(3 * LANG)))
+    g = Seite(browser, "about:blank", 390, 844)
+    g.kontext.add_init_script(
+        "Object.defineProperty(navigator, 'vendor', { get: () => 'Apple Computer, Inc.' })")
+    g.s.goto(adresse + link)
+    bereiche: list[str] = []
+    g.s.on("request", lambda r: bereiche.append(r.headers.get("range", ""))
+           if "/ansehen/" in r.url else None)
+    with g.s.expect_response("**/ansehen/**"):
+        g.s.get_by_role("button", name="Anhören").click()
+    g.s.keyboard.press("Escape")
+    g.s.wait_for_timeout(500)
+    assert len(bereiche) < 5, "fuenf Stuecke waeren die ganze Datei"
+    vorher = len(bereiche)
+    g.s.wait_for_timeout(500)
+    assert len(bereiche) == vorher
+    g.ende()
+
+
+def test_a_recording_can_be_opened_again_and_again(gast: Any) -> None:
+    """Jedes Mal laedt sie neu. Ist die Menge der Adresse weg, holt die Seite eine neue."""
+    link = _link(("Ton.wav", _ton()), mal=5)
+    g = gast(link)
+
+    def oeffnen(zahl: int) -> None:
+        assert _ansehen(g, "Ton.wav", "audio").evaluate(SPRINGEN, 0.1)[:3] == [True, None, True]
+        assert _abrufe() == zahl
+        g.s.keyboard.press("Escape")
+        g.s.locator("#blatt").wait_for(state="hidden")
+    oeffnen(1)
+    oeffnen(1)
+    _aufbrauchen()
+    oeffnen(2)
+    oeffnen(2)
+    for _ in range(3):  # Inzwischen holen andere den Rest.
+        Geraet().json("POST", "/api/geteilt/holen", {"marke": link[3:], "nr": 0})
+    _aufbrauchen()
+    g.s.locator(".datei button.haupt").click()
+    g.s.locator("#fehler", has_text="Dieser Link ist aufgebraucht").wait_for()
+    assert g.s.locator("#blatt").is_hidden()
+
+
+def test_nothing_plays_out_of_nowhere(geraete: tuple[Seite, Seite]) -> None:
+    """Noch waehrend die Datei laedt, benennt man sie um. Das Fenster baut sich dabei neu auf."""
+    s = geraete[1].s
+    geraete[1].hoch(("Ton.wav", "audio/wav", _ton(250)))
+    geraete[1].fertig("Ton.wav")
+    s.evaluate("""() => { window.gespielt = 0;
+      HTMLMediaElement.prototype.play = async () => { window.gespielt++; }; }""")
+    netz = s.context.new_cdp_session(s)
+    netz.send("Network.enable")
+    netz.send("Network.emulateNetworkConditions", {"offline": False, "latency": 5,
+                                                   "downloadThroughput": 3e6,
+                                                   "uploadThroughput": 3e6})
+    geraete[1].datei("Ton.wav").locator(".haupt").click()
+    with s.expect_response(lambda r: "/api/datei/" in r.url) as antwort:
+        s.locator("#blatt").get_by_role("button", name="Abspielen").click()
+    s.locator("#blatt").get_by_role("button", name="Umbenennen").click()
+    s.locator("#frage input").fill("Lied")
+    s.locator("#frage [type=submit]").click()
+    s.locator("#blatt h2", has_text="Lied.wav").first.wait_for()
+    antwort.value.finished()
+    s.wait_for_timeout(200)
+    assert s.evaluate("window.gespielt") == 0
+    s.locator("#blatt").get_by_role("button", name="Abspielen").wait_for()
+
+
+def test_the_own_video_loads_only_when_played(geraete: tuple[Seite, Seite]) -> None:
+    handy = geraete[1]
+    s = handy.s
+    handy.hoch(("Ton.wav", "audio/wav", _ton(20)), ("kaputt.mp4", "video/mp4",
+                                                   b"\x00\x00\x00\x18ftypisom" + b"x" * 5000))
+    handy.fertig("Ton.wav")
+    handy.fertig("kaputt.mp4")
+    geladen: list[Any] = []
+    s.on("request", lambda r: geladen.append(r) if "/api/datei/" in r.url else None)
+    handy.datei("Ton.wav").locator(".haupt").click()
+    start = s.locator("#blatt").get_by_role("button", name="Abspielen")
+    start.wait_for()
+    s.wait_for_timeout(200)
+    assert geladen == [], "nur nachsehen kostet nichts"
+    start.click()
+    ton = s.locator("#blatt audio")
+    ton.wait_for()
+    assert ton.evaluate(f"""async (v) => {{ v.muted = true; await v.play();
+      while (v.currentTime < 0.1) await {WARTEN}; return true; }}""")
+    assert [r.headers["range"] for r in geladen] == ["bytes=0-320043"], "klein: in einem Stueck"
+    handy.passt()
+    s.keyboard.press("Escape")
+    handy.datei("kaputt.mp4").locator(".haupt").click()
+    s.locator("#blatt").get_by_role("button", name="Abspielen").click()
+    s.locator("#blatt", has_text="Dein Browser kann diese Datei nicht abspielen").wait_for()
 
 
 def test_the_link_password_runs_out_while_watching(gast: Any,

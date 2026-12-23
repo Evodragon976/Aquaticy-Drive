@@ -7,8 +7,9 @@ und Tablet sich nicht in die Quere. Eine Datei findet nur, in wessen Verzeichnis
 Aufraeumen (``aufraeumen_taeglich`` und nach jedem Hochladen), Favoriten bleiben immer:
 1. Dateien, deren Frist vorbei ist (Einstellung, Vorgabe 90 Tage).
 2. Ist der Speicher des Kontos zu 80 % voll, die aeltesten, bis er wieder darunter liegt.
-3. Nur beim Hochladen: Haben andere Konten den gemeinsamen Speicher belegt, die eigenen aeltesten,
-   bis die neue Datei hineinpasst. Reicht das nicht, bleibt alles, und der Upload wird abgelehnt.
+3. Nur nach dem Hochladen: Haben andere Konten den gemeinsamen Speicher belegt, die eigenen
+   aeltesten, bis die neue Datei hineinpasst. Reicht das nicht, bleibt alles, und Drive lehnt den
+   Upload gleich am Anfang ab.
 """
 
 from __future__ import annotations
@@ -678,8 +679,8 @@ def vorschau(wer: str, kennung: str, datei: dict[str, Any]) -> bytes | None:
 
 # -- Hochladen ------------------------------------------------------------------------------------
 
-#: Laufende Uploads je Konto: Kennung -> (Bytes, wann, Name). Nur im Arbeitsspeicher dieser Instanz.
-_OFFEN: dict[str, dict[str, tuple[int, float, str]]] = {}
+#: Laufende Uploads je Konto: Kennung -> (Bytes, wann). Nur im Arbeitsspeicher dieser Instanz.
+_OFFEN: dict[str, dict[str, tuple[int, float]]] = {}
 #: Was gerade fertig wurde, nimmt keine Teile mehr an.
 _ABGESCHLOSSEN: OrderedDict[str, None] = OrderedDict()
 #: Teile, die dieser Server selbst angenommen hat. So muss er sie zum Pruefen nicht noch einmal
@@ -707,9 +708,8 @@ def _kosten(groesse: int) -> Verbrauch:
     return [teile + 3, 2 * teile + 2, 4 * groesse]
 
 
-def _offen_dazu(wer: str, kennung: str, groesse: int, name: str) -> tuple[int, int]:
-    """Merkt sich den Upload. Returns: so viele Bytes laedt dieses Konto gerade hoch -- und wie
-    viele davon zu frueheren Versuchen mit derselben Datei gehoeren."""
+def _offen_dazu(wer: str, kennung: str, groesse: int) -> int:
+    """Merkt sich den Upload. Returns: so viele Bytes laedt dieses Konto gerade hoch."""
     jetzt = time.monotonic()
     with _SPERRE:
         eigene = {i: e for i, e in _OFFEN.get(wer, {}).items()
@@ -717,10 +717,9 @@ def _offen_dazu(wer: str, kennung: str, groesse: int, name: str) -> tuple[int, i
         summe = sum(e[0] for e in eigene.values()) + groesse
         if summe > MAX_OFFEN:
             raise Fehler("Es laufen schon viele Uploads. Warte, bis sie fertig sind.", 429)
-        frueher = sum(e[0] for e in eigene.values() if (e[0], e[2]) == (groesse, name))
-        eigene[kennung] = (groesse, jetzt, name)
+        eigene[kennung] = (groesse, jetzt)
         _OFFEN[wer] = eigene
-    return summe, frueher
+    return summe
 
 
 def _offen_weg(wer: str, kennung: str, *, fertig: bool = False) -> None:
@@ -735,8 +734,6 @@ def _offen_weg(wer: str, kennung: str, *, fertig: bool = False) -> None:
 
 
 def hochladen_start(wer: str, name: Any, groesse: Any, ordner: Any) -> dict[str, Any]:
-    """Prueft, ob die Datei hineinpasst, und schafft wenn noetig Platz. Returns: die Marke fuer die
-    Teile und die Namen der Dateien, die dafuer weichen mussten."""
     sauber = name_pruefen(name, "Dateiname")
     if not isinstance(groesse, int) or isinstance(groesse, bool) or groesse <= 0:
         raise Fehler("Die Datei ist leer.")
@@ -745,25 +742,20 @@ def hochladen_start(wer: str, name: Any, groesse: Any, ordner: Any) -> dict[str,
     kennung = secrets.token_hex(12)
     teile = -(-groesse // TEIL)
 
-    def tun(stand: Stand) -> tuple[str, int | None]:
+    def tun(stand: Stand) -> str:
         ziel = _ordner_da(stand, ordner)
         _platz_pruefen(stand, groesse)
-        laeuft, frueher = _offen_dazu(wer, kennung, groesse, sauber)
+        laeuft = _offen_dazu(wer, kennung, groesse)
         platz = belegt(stand) + laeuft
         zaehler = _zaehler(stand)
         bedarf = [sum(n) for n in zip(zaehler["v"], haushalt.offen(wer), _kosten(groesse),
                                       strict=True)]
-        if _reicht(zaehler, platz, bedarf):
-            return ziel, None
-        zusage = haushalt.reservieren(wer, platz, bedarf, notfalls=_bleibt(stand) + laeuft)
-        # Reisst das Netz ab und jemand faengt dieselbe Datei noch einmal an, liegt vom ersten
-        # Versuch vielleicht noch etwas da. Alte Dateien muessen dafuer aber nicht weichen.
-        hoechstens = zusage.platz - laeuft + frueher
-        return ziel, hoechstens if belegt(stand) > hoechstens else None
+        if not _reicht(zaehler, platz, bedarf):
+            # Notfalls weichen danach alte Dateien (``_einpassen``). Hier zaehlt nur, ob das reicht.
+            haushalt.reservieren(wer, platz, bedarf, notfalls=_bleibt(stand) + laeuft)
+        return ziel
     try:
-        ziel, hoechstens = nachsehen(wer, tun)
-        # Der Platz ist da schon zugesagt. Was jetzt frei wird, nimmt also niemand sonst.
-        weg = [] if hoechstens is None else _platz_schaffen(wer, hoechstens)
+        ziel = nachsehen(wer, tun)
     except Fehler:
         _offen_weg(wer, kennung)
         raise
@@ -771,27 +763,18 @@ def hochladen_start(wer: str, name: Any, groesse: Any, ordner: Any) -> dict[str,
     marke = krypto.marke("hochladen", {"k": wer, "id": kennung, "n": sauber, "g": groesse,
                                        "o": ziel, "roh": aiguard.name_verdacht(str(name or ""))},
                          6 * 3600)
-    return {"marke": marke, "teil": TEIL, "teile": teile, "geloescht": weg}
-
-
-def _platz_schaffen(wer: str, hoechstens: int) -> list[str]:
-    """Loescht die eigenen aeltesten Dateien, bis nur noch *hoechstens* so viele Bytes belegt sind.
-
-    Ganz oder gar nicht: Reicht es ohne die Favoriten nicht, bleibt alles, wie es ist.
-    """
-    def tun(stand: Stand) -> list[dict[str, Any]]:
-        weg = _aelteste_weg(stand, int(time.time()), hoechstens + 1, "eng")
-        if belegt(stand) > hoechstens:
-            raise Fehler(haushalt.KEIN_PLATZ, 507)
-        return weg
-    weg = aendern(wer, tun, frei=True)
-    _weg(weg)
-    return [w["name"] for w in weg]
+    # "geloescht" liest noch, wer die App vom 23.12.2026 in einem offenen Tab hat.
+    return {"marke": marke, "teil": TEIL, "teile": teile, "geloescht": []}
 
 
 def _einpassen(wer: str, stand: Stand, jetzt: int, neue: str) -> list[dict[str, Any]]:
-    """Macht am Ende Platz, wenn die Zusage vom Start nicht reicht: weil gleichzeitig ein Upload
-    ueber einen anderen Server lief oder inzwischen ein neuer Tag ist."""
+    """Haben andere den gemeinsamen Speicher belegt, weichen fuer die neue Datei die eigenen
+    aeltesten.
+
+    Erst jetzt, wo sie geprueft und angekommen ist: Ein Upload, der abbricht oder ein Virus ist,
+    kostet nie eine alte Datei. Bis hierher liegt kurz beides im Speicher. Das ist in Ordnung, denn
+    Vercel rechnet mit dem Mittel des ganzen Monats.
+    """
     zaehler = _zaehler(stand)
     bedarf = [a + b for a, b in zip(zaehler["v"], haushalt.offen(wer), strict=True)]
     bedarf[0] += 1  # das Verzeichnis selbst

@@ -45,8 +45,9 @@ Im Speicher: `konten` (alle Namen), `k/<konto>` (Verzeichnis eines Kontos), `d/<
   `tests/test_fremd.py`.
 - Favoriten löscht Drive nie von selbst. Nie Dateien eines Kontos löschen, um einem anderen Platz
   zu machen. Gefährliche Dateien kommen nie ins Verzeichnis.
-- Muss für eine neue Datei etwas weichen, dann erst nach der Zusage vom Haushalt und ganz oder gar
-  nicht: Ein abgelehnter Upload kostet nie eine alte Datei.
+- Muss für eine neue Datei etwas weichen, dann erst ganz am Ende, wenn sie geprüft und angekommen
+  ist, und ganz oder gar nicht. Ein Upload, der abbricht, abgelehnt wird oder ein Virus ist, kostet
+  nie eine alte Datei.
 - Antwortet ClamAV nicht, heißt das Ergebnis „offen“, nie „sauber“. Teilen lässt sich nur, was
   beide geprüft haben.
 - Der ClamAV-Dienst bekommt keine Geheimnisse. Vercel gibt jedem Dienst alle Variablen des
@@ -55,6 +56,14 @@ Im Speicher: `konten` (alle Namen), `k/<konto>` (Verzeichnis eines Kontos), `d/<
   oder alle Projekte des Kontos. Wer etwas liest, schreibt oder ausliefert, meldet es vorher mit
   `ablage.anmelden` an. `tests/test_haushalt.py` vergleicht die Buchführung mit dem, was der
   Speicher wirklich gesehen hat. Ein neuer Weg gehört dort in `VERSUCHE`.
+- Vercel sagt Python nicht, wenn ein Browser abbricht. Alles, was dann noch kommt, fließt ins Leere
+  und zählt. Darum schickt `app.py` zum Abspielen höchstens `HAPPEN` Teile je Anfrage. Nennt der
+  Browser selbst ein Ende, bekommt er genau das, sonst spielt Safari nicht. Auf Apple-Geräten lädt
+  `abspielen` (`gemeinsam.js`) die Datei darum einmal ganz, Stück für Stück.
+- Eine neue Adresse zum Ansehen zählt als Abruf. Die Seite holt sie nur, wenn die alte nichts mehr
+  hergibt (404, 410), nie weil die Datei kaputt ist, und nie zwei ohne Erfolg hintereinander.
+- Wer die App beim Wechsel der Fassung offen hat, nutzt weiter das alte `app.js`. Felder in den
+  Antworten darum nicht einfach streichen.
 - Wer ohne Anmeldung kommt, löst fast nie einen echten Zugriff aus. Dafür gibt es den
   Zwischenspeicher von Vercel (`frisch=False`): kostenlos, aber bis zu eine Minute alt.
 - Dateien, Namen und Passwörter nie in Protokolle schreiben.

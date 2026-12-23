@@ -24,7 +24,17 @@ Noch am ersten Tag behoben:
   teilten sich deren Menge. Ab dem vierten brach der Download ab.
 - Mit sehr vielen winzigen Anfragen ließ sich über einen einzigen Link fast die ganze Datenmenge
   eines Monats verbrauchen. Jetzt zählt bei jedem Abruf, was wirklich fließt.
-- In Videos zu springen kostet rund ein Viertel weniger Daten.
+- Nach jedem Sprung in einem Video lieferte Drive den ganzen Rest aus, auch wenn ihn niemand mehr
+  brauchte. Jetzt kommen Videos in Stücken. Auf iPhone, iPad und in Safari laden sie einmal ganz,
+  danach kostet Springen nichts mehr.
+- Eigene Videos und Musik laden erst, wenn du sie abspielst.
+- Ein beschädigtes Video konnte in Sekunden alle Abrufe eines Links verbrauchen.
+- Ließ sich ein Video nicht abspielen, stand dort immer, der Browser könne es nicht. Jetzt steht dort
+  der wahre Grund, etwa eine aufgebrauchte Datenmenge.
+- Während ein großes Foto lud, war die Fläche leer. Jetzt steht dort „Öffnet …“.
+- Am Handy war im Feld zum Sortieren nur „Neue…“ zu lesen.
+- Drive löschte alte Dateien schon, wenn ein Upload begann. Brach er ab oder war es ein Virus, waren
+  sie trotzdem weg. Jetzt weichen sie erst, wenn die neue Datei geprüft und angekommen ist.
 - Nach dem Hochladen verdeckte das Upload-Fenster auf dem Tablet die Knöpfe „Löschen“ und „Auswahl
   beenden“.
 - Nach etwa vier Dateien ließ sich auf Vercel nichts mehr ändern oder hochladen. Vercel nennt die

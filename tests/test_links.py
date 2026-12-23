@@ -175,14 +175,48 @@ def test_a_whole_class_can_tap_at_the_same_second(
         assert kind.ruf("GET", ansehen) == kind.ruf("GET", laden) == PNG
 
 
+def _abspielen(gast: Geraet, weg: str, von: int) -> bytes:
+    """Fragt wie Chrome und Firefox: alles ab hier -- und weiter, bis das Ende da ist."""
+    daten = b""
+    while True:
+        daten += gast.ruf("GET", weg, range=f"bytes={von + len(daten)}-")
+        assert gast.status == 206
+        bis, _, groesse = gast.kopf["content-range"].rpartition("-")[2].partition("/")
+        assert len(daten) == int(bis) + 1 - von
+        if int(bis) + 1 == int(groesse):
+            return daten
+
+
+def test_a_player_gets_small_portions(tablet: Geraet, gast: Geraet) -> None:
+    """Vercel sagt Drive nicht, dass der Browser abgebrochen hat. Ohne Grenze liefe nach jedem
+    Sprung der ganze Rest ins Leere und zaehlte trotzdem."""
+    film = MP4 + os.urandom(4 * ablage.TEIL)
+    kennung = tablet.hoch("film.mp4", film)["id"]
+    laden, ansehen = _abruf(gast, _teilen(tablet, kennung))
+    for geraet, weg in ((gast, ansehen), (tablet, f"/api/datei/{kennung}?zeigen=1")):
+        assert geraet.ruf("GET", weg, range="bytes=0-") == film[:2 * ablage.TEIL]
+        assert geraet.kopf["content-range"] == f"bytes 0-{2 * ablage.TEIL - 1}/{len(film)}"
+        von = ablage.TEIL + 5
+        assert geraet.ruf("GET", weg, range=f"bytes={von}-") == film[von:3 * ablage.TEIL]
+        # Mit einem Ende bekommt der Browser genau das. Safari spielt sonst nicht.
+        assert geraet.ruf("GET", weg, range="bytes=0-1") == film[:2]
+        assert geraet.ruf("GET", weg, range=f"bytes=7-{len(film) - 1}") == film[7:]
+        assert geraet.ruf("GET", weg, range="bytes=-9") == film[-9:]
+        # Mehrere Bereiche auf einmal gibt es nicht. Dann kommt alles, nicht nur der Anfang.
+        for egal in ("", "bytes=0-1,5-"):
+            assert geraet.ruf("GET", weg, range=egal) == film and geraet.status == 200
+    # Ein abgebrochener Download geht am Stueck weiter.
+    for geraet, weg in ((gast, laden), (tablet, f"/api/datei/{kennung}")):
+        assert geraet.ruf("GET", weg, range="bytes=100-") == film[100:]
+
+
 def test_viewing_and_downloading_count_once(tablet: Geraet, gast: Geraet) -> None:
     """Ein Video fragt nach vielen Stuecken. Der Download danach muss trotzdem ganz ankommen."""
     film = MP4 + os.urandom(2 * ablage.TEIL)
     marke = _teilen(tablet, tablet.hoch("film.mp4", film)["id"], mal=1)
     laden, ansehen = _abruf(gast, marke)
-    ende = len(film) - 1
-    for von in (0, ende - 9, 48, 0, 5_000_000, 100, 7_000_000):
-        assert gast.ruf("GET", ansehen, range=f"bytes={von}-") == film[von:]
+    for von in (0, len(film) - 10, 48, 0, 5_000_000, 100, 7_000_000):
+        assert _abspielen(gast, ansehen, von) == film[von:]
     assert gast.ruf("GET", laden) == film
     assert tablet.liste()["links"][0]["zahl"] == 1
     gast.json("POST", "/api/geteilt/holen", {"marke": marke, "nr": 0})
@@ -228,7 +262,7 @@ def test_a_film_ends_quietly_when_nothing_is_left(tablet: Geraet, gast: Geraet,
     monkeypatch.setattr(links, "_hoechstmenge", lambda *_: 7 * ablage.TEIL)
     film = MP4 + b"x" * (5 * ablage.TEIL)
     ansehen = _abruf(gast, _teilen(tablet, tablet.hoch("film.mp4", film)["id"]))[1]
-    stueck = gast.ruf("GET", ansehen, range="bytes=0-")
+    stueck = gast.ruf("GET", ansehen, range=f"bytes=0-{len(film) - 1}")
     assert gast.status == 206 and int(gast.kopf["content-length"]) == len(film)
     assert ablage.TEIL <= len(stueck) < len(film) and film.startswith(stueck)
     antwort = gast.json("GET", ansehen, range=f"bytes={len(stueck)}-")
