@@ -12,7 +12,7 @@ import threading
 from typing import Any
 
 from drive import haushalt, krypto
-from drive.ablage import aendern, anlegen, konto_loeschen, laden, leer, nachsehen
+from drive.ablage import aendern, anlegen, konto_loeschen, laden, leer, nachsehen, nebenbei
 from drive.gemeinsam import Bremse, Fehler, Stand
 
 SITZUNG = 60 * 86_400
@@ -69,7 +69,7 @@ def registrieren(name: Any, passwort: Any, ip: str) -> str:
     if not 2 <= len(wie) <= 40 or not wie.isprintable():
         raise Fehler("Der Name braucht 2 bis 40 Zeichen.")
     geheim = _passwort_pruefen(passwort, wie)
-    haushalt.eintragen_pruefen(haushalt.laden()[0], wie)
+    haushalt.eintragen_pruefen(haushalt.laden(frisch=False)[0], wie)
     BREMSE_NEU.zaehlen(ip)
     wer = secrets.token_hex(6)
     stand = leer()
@@ -89,13 +89,28 @@ def _sitzung(wer: str, konto: dict[str, Any]) -> str:
 _NIEMAND = {"salz": base64.b64encode(b"niemand-niemand!").decode("ascii"), "hash": ""}
 
 
+def _suchen(name: str, *, frisch: bool) -> tuple[str, dict[str, Any] | None]:
+    wer = haushalt.finden(haushalt.laden(frisch=frisch)[0], name) if name else ""
+    if not wer:
+        return "", None
+    # Zum Vergleichen reicht irgendein Stand. Passt es nicht, schaut ``anmelden`` genau nach.
+    stand = laden(wer)[0] if frisch else nebenbei(wer, float("inf"))
+    return wer, dict(stand["konto"])
+
+
 def anmelden(name: Any, passwort: Any, ip: str) -> str:
+    """Returns: die Sitzung. Wer nur raet, kostet keinen Zugriff auf den Speicher."""
     wie = haushalt.schluessel(str(name or "")[:200])
     BREMSE.pruefen(ip)
     BREMSE_NAME.pruefen(wie)
-    wer = haushalt.finden(haushalt.laden()[0], wie) if wie else ""
-    konto = laden(wer)[0]["konto"] if wer else None
-    if not stimmt(konto or _NIEMAND, passwort) or not konto:
+    wer, konto = _suchen(wie, frisch=False)
+    passt = stimmt(konto or _NIEMAND, passwort)
+    if not (konto and passt) and wie and haushalt.darf_frisch():
+        # Vielleicht ist das Konto oder das Passwort keine Minute alt. Dann einmal genau.
+        wer, neu = _suchen(wie, frisch=True)
+        if neu and (not konto or neu["hash"] != konto["hash"]):
+            konto, passt = neu, stimmt(neu, passwort)
+    if not konto or not passt:
         BREMSE.zaehlen(ip)
         BREMSE_NAME.zaehlen(wie)
         raise Fehler("Name oder Passwort stimmt nicht.", 401)
@@ -103,11 +118,12 @@ def anmelden(name: Any, passwort: Any, ip: str) -> str:
     return _sitzung(wer, konto)
 
 
-def angemeldet(marke: str, *, frisch: bool = False) -> tuple[str, Stand] | None:
+def angemeldet(marke: str, wie: str = "") -> tuple[str, Stand] | None:
     """Wem gehoert diese Sitzung? Returns: Konto und Verzeichnis, sonst None.
 
-    Eine falsche oder fehlende Marke kostet keinen Zugriff auf den Speicher. Ohne *frisch* reicht
-    ein Verzeichnis, das hoechstens ein paar Sekunden alt ist.
+    Eine falsche oder fehlende Marke kostet keinen Zugriff auf den Speicher. *wie*: "frisch" liest
+    das Verzeichnis neu, "nebenbei" nimmt den Zwischenspeicher von Vercel. Sonst reicht eins, das
+    hoechstens ein paar Sekunden alt ist.
     """
     if not marke:
         return None
@@ -122,7 +138,9 @@ def angemeldet(marke: str, *, frisch: bool = False) -> tuple[str, Stand] | None:
             raise Fehler("Melde dich noch einmal an.", 401)
         return stand
     try:
-        return wer, tun(laden(wer)[0]) if frisch else nachsehen(wer, tun)
+        if wie == "frisch":
+            return wer, tun(laden(wer)[0])
+        return wer, tun(nebenbei(wer)) if wie == "nebenbei" else nachsehen(wer, tun)
     except Fehler as exc:
         if exc.status == 401:
             return None

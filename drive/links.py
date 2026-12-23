@@ -14,7 +14,9 @@ import base64
 import binascii
 import hmac
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from drive import ablage, krypto
@@ -26,15 +28,17 @@ MAL = (1, 5, 20, 100)
 MAX_LINKS = 50
 MAX_DATEIEN = 20
 MIN_PASSWORT = 6
-#: So lange gilt die Adresse, mit der der Browser eine Datei dann wirklich holt.
+#: So lange gilt die Adresse, mit der der Browser eine Datei dann wirklich holt. Sie liefert die
+#: Datei hoechstens dreimal aus: Das reicht, um einen abgebrochenen Download fortzusetzen.
 HOLEN = 30 * 60
+HOLEN_MAL = 3
 
 _BESUCH = Bremse(120, 600, "Zu viele Zugriffe. Warte ein paar Minuten.")
 _RATEN = Bremse(8, 15 * 60)
 _RATEN_LINK = Bremse(60, 15 * 60)
 
 _WEG = "Diesen Link gibt es nicht mehr. Frag die Person, von der du ihn hast."
-_PAUSE = "Dieser Link ist gerade nicht erreichbar. Frag die Person, von der du ihn hast."
+PAUSE = "Dieser Link ist gerade nicht erreichbar. Frag die Person, von der du ihn hast."
 
 
 # -- Marken ---------------------------------------------------------------------------------------
@@ -133,9 +137,9 @@ def _finden(text: Any, ip: str) -> tuple[str, str, Stand, dict[str, Any]]:
     def tun(stand: Stand) -> tuple[str, str, Stand, dict[str, Any]]:
         return wer, kennung, stand, _gueltig(stand, kennung)
     try:
-        return ablage.nachsehen(wer, tun)
+        return ablage.nachsehen(wer, tun, fremd=True)
     except Fehler as exc:  # Auch ein geloeschtes Konto heisst hier nur: Den Link gibt es nicht.
-        raise Fehler(_PAUSE if exc.status == 429 else _WEG, 404) from exc
+        raise Fehler(PAUSE if exc.status == 429 else _WEG, 404) from exc
 
 
 def _ausweis(kennung: str, link: dict[str, Any]) -> dict[str, str]:
@@ -181,6 +185,11 @@ def _karte(zweck: str, wer: str, kennung: str, datei: str) -> str:
     return krypto.marke(zweck, {"k": wer, "l": kennung, "d": datei}, HOLEN)
 
 
+def _noch_frei(link: dict[str, Any]) -> None:
+    if link["zahl"] >= _hoechstens(link):
+        raise Fehler("Dieser Link ist aufgebraucht. Frag die Person, von der du ihn hast.", 410)
+
+
 def holen(text: Any, nr: Any, ausweis: Any, ip: str) -> str:
     """Zaehlt einen Download. Returns: die Karte, mit der der Browser die Datei holt."""
     wer, kennung, stand, link = _finden(text, ip)
@@ -189,31 +198,48 @@ def holen(text: Any, nr: Any, ausweis: Any, ip: str) -> str:
     datei = next((i for n, i, _ in _zeigbar(stand, link) if type(nr) is int and n == nr), "")
     if not datei:
         raise Fehler("Diese Datei gibt es nicht mehr.", 404)
+    _noch_frei(link)  # Die Zahl waechst nur. Ist hier Schluss, dann auch im neuesten Stand.
 
     def tun(stand: Stand) -> None:
         eintrag = stand["links"].get(kennung)
         if not eintrag:
             raise Fehler(_WEG, 404)
-        if eintrag["zahl"] >= _hoechstens(eintrag):
-            raise Fehler("Dieser Link ist aufgebraucht. Frag die Person, von der du ihn hast.",
-                         410)
+        _noch_frei(eintrag)
         eintrag["zahl"] += 1
     try:
         ablage.aendern(wer, tun)
     except Fehler as exc:
         # Gruende aus dem Konto (Monat aufgebraucht, zu viel los) gehen Fremde nichts an.
-        raise exc if exc.status in (404, 410) else Fehler(_PAUSE, 503) from exc
+        raise exc if exc.status in (404, 410) else Fehler(PAUSE, 503) from exc
     return _karte("linkdatei", wer, kennung, datei)
 
 
-def einloesen(zweck: str, karte: str, ip: str) -> tuple[str, dict[str, Any]]:
-    """Die Datei zu einer Karte -- solange es Link und Datei noch gibt."""
+#: Karte -> so viele Bytes hat dieser Server damit schon ausgeliefert.
+_GEHOLT: OrderedDict[str, int] = OrderedDict()
+_SPERRE = threading.Lock()
+
+
+def geholt(karte: str, menge: int, groesse: int) -> None:
+    """Zaehlt mit, was eine Karte ausliefert. Sonst waere ein Link fuer *einen* Download fuer
+    beliebig viele gut. Ohne *menge*: Darf noch ein Download beginnen?"""
+    with _SPERRE:
+        bisher = _GEHOLT.get(karte, 0) + menge
+        if bisher >= HOLEN_MAL * groesse + (menge > 0):
+            raise Fehler("Diese Adresse ist aufgebraucht. Öffne den Link noch einmal.", 410)
+        _GEHOLT[karte] = bisher
+        _GEHOLT.move_to_end(karte)
+        while len(_GEHOLT) > 2000:
+            _GEHOLT.popitem(last=False)
+
+
+def einloesen(zweck: str, karte: str, ip: str) -> tuple[str, str, dict[str, Any]]:
+    """Konto, Kennung und Datei zu einer Karte -- solange es Link und Datei noch gibt."""
     try:
         angaben = krypto.marke_lesen(zweck, karte)
     except krypto.KryptoFehler as exc:
         raise Fehler("Diese Adresse gilt nicht mehr. Öffne den Link noch einmal.", 404) from exc
     _BESUCH.zugriff(ip)
-    kennung, datei = str(angaben["l"]), str(angaben["d"])
+    wer, kennung, datei = str(angaben["k"]), str(angaben["l"]), str(angaben["d"])
 
     def tun(stand: Stand) -> dict[str, Any]:
         link = stand.get("links", {}).get(kennung)
@@ -222,6 +248,8 @@ def einloesen(zweck: str, karte: str, ip: str) -> tuple[str, dict[str, Any]]:
             raise Fehler(_WEG, 404)
         return dict(eintrag)
     try:
-        return datei, ablage.nachsehen(str(angaben["k"]), tun)
+        eintrag = ablage.nachsehen(wer, tun, fremd=True)
     except Fehler as exc:
         raise Fehler(_WEG, 404) from exc
+    geholt(karte, 0, int(eintrag["groesse"]))
+    return wer, datei, eintrag

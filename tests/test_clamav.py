@@ -79,6 +79,24 @@ def test_a_clean_file_passes_both(tablet: Geraet, dienst: Callable[..., Nachbau]
         "der Dienst erfaehrt nicht einmal den Namen"
 
 
+@pytest.mark.parametrize(("groesse", "bytes_", "teile"), [
+    (3_000_000, 6_000_000, 0),  # annehmen und weiterschicken
+    (9_000_000, 27_000_000, 3)])  # annehmen, dann holt der Dienst sie ab: aus dem Speicher und hin
+def test_the_check_counts_too(tablet: Geraet, dienst: Callable[..., Nachbau],
+                              groesse: int, bytes_: int, teile: int) -> None:
+    from drive import ablage, haushalt
+
+    dienst(SAUBER)
+
+    def verbraucht() -> list[int]:
+        stand = ablage.laden(tablet.wer)[0]["zaehler"]["v"]
+        return [a + b for a, b in zip(stand, haushalt.offen(tablet.wer), strict=True)]
+    vorher = verbraucht()
+    tablet.hoch("a.bin", b"x" * groesse)
+    mehr = [a - b for a, b in zip(verbraucht(), vorher, strict=True)]
+    assert bytes_ <= mehr[2] < bytes_ + 50_000 and teile <= mehr[1] <= teile + 5
+
+
 def test_a_known_virus_is_deleted(tablet: Geraet, dienst: Callable[..., Nachbau],
                                   tmp_path: Path) -> None:
     dienst({"stand": "fund", "name": "Win.Trojan.Agent-1<b>"})

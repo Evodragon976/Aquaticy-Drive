@@ -116,9 +116,10 @@ $("tor-form").addEventListener("submit", async (e) => {
 
 // -- Liste laden und zeigen -----------------------------------------------------------------------
 
-async function laden() {
+async function laden(pfad = "/api/liste") {
   zuletzt = Date.now();
-  const neu = await api("/api/liste");
+  const neu = await api(pfad);
+  if (!neu.dateien) return; // nebenbei nachgesehen, und es gibt nichts Neues
   daten = neu;
   gewaehlt = new Set([...gewaehlt].filter((id) => neu.dateien.some((d) => d.id === id)));
   $("tor").hidden = true;
@@ -1302,11 +1303,12 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 // Was ein anderes Geraet hochlaedt, soll hier von selbst auftauchen -- aber nur, solange jemand
-// die Seite wirklich benutzt: Jedes Nachsehen kostet einen Zugriff auf den Speicher.
-const nachsehen = (abstand) => {
+// die Seite wirklich benutzt. Von selbst schaut die App nur in den Zwischenspeicher von Vercel:
+// Der ist kostenlos und hoechstens eine Minute alt.
+const nachsehen = (abstand, still) => {
   if (!daten || document.hidden || aktiv || waehlt || Date.now() - zuletzt < abstand
     || document.querySelector("dialog[open]")) return;
-  laden().catch(() => {});
+  laden(still ? "/api/liste?still=" + daten.nr : undefined).catch(() => {});
 };
 for (const art of ["pointerdown", "keydown", "scroll"]) {
   window.addEventListener(art, () => { beruehrt = Date.now(); }, { passive: true });
@@ -1315,7 +1317,7 @@ document.addEventListener("visibilitychange", () => {
   beruehrt = Date.now();
   nachsehen(3000);
 });
-setInterval(() => { if (Date.now() - beruehrt < 150000) nachsehen(40000); }, 45000);
+setInterval(() => { if (Date.now() - beruehrt < 150000) nachsehen(40000, true); }, 45000);
 
 async function anfangen() {
   try {

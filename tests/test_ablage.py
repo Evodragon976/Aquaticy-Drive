@@ -68,6 +68,25 @@ def test_a_second_server_with_an_older_index_looks_again(
     assert list(_dateien(tablet)) == ["anders.txt"]
 
 
+def test_one_broken_account_does_not_stop_the_night_for_all(
+        tablet: Geraet, fremd: Geraet, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    kaputt = tablet.hoch("a.txt", b"abc")["id"]
+    fremd.hoch("alt.txt", b"abc")
+    (tmp_path / "speicher" / "drive" / "k" / tablet.wer).write_bytes(b"kaputt" * 20)
+    rest = tmp_path / "speicher" / "drive" / "d" / ("f" * 24) / "000"
+    rest.parent.mkdir()
+    rest.write_bytes(b"x")
+    os.utime(rest, (1, 1))
+    ablage._MERKER.clear()
+    _zeit(monkeypatch, 91)
+    zahl = fremd.json("GET", "/api/aufraeumen", authorization="Bearer " + "c" * 32)
+    assert fremd.status == 200 and zahl["geloescht"] == 1, "beim anderen Konto ist die Frist um"
+    assert zahl["reste"] == 0 and rest.exists(), "was dem kaputten Konto gehoert, weiss niemand"
+    assert (tmp_path / "speicher" / "drive" / "d" / kaputt).exists()
+    assert "[Drive] Aufraeumen: KryptoFehler" in capsys.readouterr().err
+
+
 def test_nothing_lies_in_the_storage_in_the_clear(tablet: Geraet, tmp_path: Path) -> None:
     tablet.hoch("geheimer-name.txt", b"sehr geheimer Inhalt " * 50)
     roh = b"".join(p.read_bytes() for p in (tmp_path / "speicher").rglob("*") if p.is_file())

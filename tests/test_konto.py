@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -150,7 +151,45 @@ def test_strangers_cost_no_storage_access(tablet: Geraet, zugriffe: Counter[str]
         bot.ruf("GET", pfad)
     bot.json("POST", "/api/geteilt", {"marke": "A" * 40})
     bot.ruf("PUT", "/api/hochladen/teil?n=0", roh=b"abc", x_marke="gefaelscht.x")
-    assert not zugriffe
+    assert zugriffe["lesen"] == zugriffe["schreiben"] == 0
+
+
+# -- Der Zwischenspeicher von Vercel hinkt bis zu einer Minute nach ----------------------------
+
+def test_a_brand_new_account_can_log_in_elsewhere_at_once(
+        tablet: Geraet, cdn: Callable[[], None], fremd: Geraet) -> None:
+    handy = Geraet()
+    handy.json("POST", "/api/anmelden", {"name": "Kim", "passwort": PASSWORT})
+    assert handy.status == 200 and handy.liste()["name"] == "Kim"
+
+
+def test_a_new_password_counts_at_once(tablet: Geraet, cdn: Callable[[], None]) -> None:
+    cdn()
+    tablet.json("POST", "/api/passwort", {"alt": PASSWORT, "neu": "Neue Wellen 88"})
+    ablage._MERKER.clear()  # Ein anderer Server kennt nur, was im Zwischenspeicher steht.
+    handy, dieb = Geraet(), Geraet()
+    handy.json("POST", "/api/anmelden", {"name": "Jo", "passwort": "Neue Wellen 88"})
+    assert handy.status == 200 and handy.liste()["name"] == "Jo"
+    ablage._MERKER.clear()
+    dieb.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
+    dieb.liste()
+    assert dieb.status == 401, "mit dem alten Passwort kommt niemand mehr an die Dateien"
+
+
+def test_guessing_cannot_force_real_accesses(
+        tablet: Geraet, cdn: Callable[[], None], fremd: Geraet) -> None:
+    """Nach zehn Fehlversuchen in der Stunde reicht jedem der Zwischenspeicher."""
+    for n in range(12):
+        Geraet().json("POST", "/api/anmelden", {"name": f"x{n}", "passwort": PASSWORT},
+                      ip=f"10.0.0.{n}")
+    handy = Geraet()
+    handy.json("POST", "/api/anmelden", {"name": "Kim", "passwort": PASSWORT})
+    assert handy.status == 401, "Kim ist noch keine Minute alt"
+    handy.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
+    assert handy.status == 200
+    cdn()
+    handy.json("POST", "/api/anmelden", {"name": "Kim", "passwort": PASSWORT})
+    assert handy.status == 200
 
 
 # -- Neue Konten haben Grenzen ----------------------------------------------
@@ -170,7 +209,8 @@ def test_only_a_few_new_accounts_a_day(monkeypatch: pytest.MonkeyPatch) -> None:
     spaet = Geraet()
     spaet.json("POST", "/api/registrieren", {"name": "Zu viel", "passwort": PASSWORT})
     assert spaet.status == 403
-    monkeypatch.setattr(haushalt, "heute", lambda: "2099-01-02")
+    morgen = haushalt.heute() + 1
+    monkeypatch.setattr(haushalt, "heute", lambda: morgen)
     spaet.konto("Morgen geht es")
 
 
@@ -222,9 +262,15 @@ def test_the_first_account_moves_over(frisch: Geraet) -> None:
     frisch.json("POST", "/api/registrieren", {"name": "jo", "passwort": PASSWORT})
     assert frisch.status == 409, "der Name gehoert schon jemandem"
     frisch.json("POST", "/api/anmelden", {"name": "Jo", "passwort": PASSWORT})
-    assert frisch.status == 200 and frisch.liste()["tage"] == 30
+    assert frisch.status == 200
+    # Links gab es damals noch nicht. Teilen geht trotzdem, auch gleich als Erstes.
+    frisch.json("POST", "/api/teilen", {"tat": "neu", "ids": [kennung], "tage": 7, "mal": 1})
+    assert frisch.status == 200 and len(frisch.liste()["links"]) == 1
+    assert frisch.liste()["tage"] == 30
     assert frisch.ruf("GET", f"/api/datei/{kennung}") == b"abc"
     assert lager.lesen("drive/index") is None
+    frisch.json("POST", "/api/pruefen", {"id": kennung})
+    assert frisch.status == 200
     Geraet().konto("Kim")
     assert len(haushalt.laden()[0]["konten"]) == 2
 

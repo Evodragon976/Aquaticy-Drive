@@ -20,7 +20,7 @@ Wer etwas in `clamav/` ändert, baut zusätzlich das Bild: `docker build -t clam
 - `drive/app.py` Seite und API (WSGI, ohne Rahmenwerk). `drive/web/` die Oberfläche: `app.js` die
   App, `teilen.js` die Seite hinter einem Link (`/t#…`), `gemeinsam.js` für beide.
 - `konto.py` Konten und Anmeldung. `haushalt.py` das Verzeichnis aller Konten und die harten
-  Grenzen für Platz und Schreibvorgänge. `gemeinsam.py` Meldungen und Bremsen.
+  Grenzen für Platz und Verbrauch. `gemeinsam.py` Meldungen und Bremsen.
 - `ablage.py` Dateien eines Kontos: Ordner, Hochladen in Teilen von 4 MB, Aufräumen (Frist, 80 %).
   `links.py` Teilen per Link.
 - `speicher.py` Vercel Blob oder ein Ordner am Rechner. `krypto.py` Verschlüsselung und Marken.
@@ -47,8 +47,12 @@ Im Speicher: `konten` (alle Namen), `k/<konto>` (Verzeichnis eines Kontos), `d/<
   beide geprüft haben.
 - Der ClamAV-Dienst bekommt keine Geheimnisse. Vercel gibt jedem Dienst alle Variablen des
   Projekts; `dienst.py` wirft sie beim Start weg.
-- Jeder Zugriff auf den Speicher zählt (siehe README, Grenzen). `tests/test_haushalt.py` hält
-  fest, was die häufigsten Schritte kosten. Wer ohne Anmeldung kommt, löst keinen Zugriff aus.
+- **Jeder Zugriff und jedes Byte zählt** (siehe README, Grenzen), sonst sperrt Vercel den Speicher
+  oder alle Projekte des Kontos. Wer etwas liest, schreibt oder ausliefert, meldet es vorher mit
+  `ablage.anmelden` an. `tests/test_haushalt.py` vergleicht die Buchführung mit dem, was der
+  Speicher wirklich gesehen hat. Ein neuer Weg gehört dort in `VERSUCHE`.
+- Wer ohne Anmeldung kommt, löst fast nie einen echten Zugriff aus. Dafür gibt es den
+  Zwischenspeicher von Vercel (`frisch=False`): kostenlos, aber bis zu eine Minute alt.
 - Dateien, Namen und Passwörter nie in Protokolle schreiben.
 - HTML und SVG aus Dateien nie anzeigen, nur herunterladen. In der Oberfläche Text nur mit
   `textContent`, kein Code und keine Stile in der Seite selbst (Content-Security-Policy).

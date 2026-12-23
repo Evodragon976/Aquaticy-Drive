@@ -125,6 +125,25 @@ def test_from_tablet_to_phone(geraete: tuple[Seite, Seite], tmp_path: Path) -> N
     handy.passt()
 
 
+def test_new_files_appear_by_themselves(geraete: tuple[Seite, Seite]) -> None:
+    """Das Handy liegt offen da, das Tablet laedt hoch. Nach einer Weile ruht das Nachsehen."""
+    tablet, handy = geraete
+    handy.s.clock.install()
+    handy.s.reload()
+    handy.s.locator("#app").wait_for()
+    fragen: list[str] = []
+    handy.s.on("request", lambda r: fragen.append(r.url) if "/api/liste" in r.url else None)
+    tablet.hoch(("neu.txt", "text/plain", b"hallo"))
+    tablet.fertig("neu.txt")
+    assert handy.datei("neu.txt").count() == 0
+    handy.s.clock.run_for(46_000)
+    handy.datei("neu.txt").wait_for()
+    handy.s.clock.run_for(45_000)
+    assert handy.datei("neu.txt").count() == 1, "gibt es nichts Neues, bleibt alles, wie es ist"
+    handy.s.clock.run_for(600_000)
+    assert 2 <= len(fragen) <= 4 and all("?still=" in f for f in fragen)
+
+
 def test_summary_question_and_text(geraete: tuple[Seite, Seite]) -> None:
     _, handy = geraete
     handy.hoch(("Einladung.txt", "text/plain", BRIEF.encode()))
@@ -228,6 +247,47 @@ def test_folders_stars_search_and_delete(geraete: tuple[Seite, Seite]) -> None:
     s.locator("#frage").get_by_role("button", name="Löschen").click()
     tablet.datei("drei.txt").wait_for(state="detached")
     assert handy.s.locator("#app").is_visible()
+
+
+def _liste_faelschen(seite: Seite) -> dict[str, Any]:
+    """Was hier hineinkommt, ersetzt den echten Teil der Liste."""
+    anders: dict[str, Any] = {}
+
+    def antworten(route: Any) -> None:
+        echt = route.fetch()
+        route.fulfill(response=echt, json={**echt.json(), **anders})
+    seite.s.route("**/api/liste*", antworten)
+    return anders
+
+
+def test_the_notice_about_deleted_files_comes_once(geraete: tuple[Seite, Seite]) -> None:
+    """Stand schon eine Meldung da, kam der Hinweis nicht (oder erst irgendwann spaeter)."""
+    s = geraete[0].s
+    anders = _liste_faelschen(geraete[0])
+    anders["speicher"] = {"belegt": 195_000_000, "grenze": 250_000_000, "schwelle": 0.8}
+    s.reload()
+    s.locator("#meldung", has_text="Dein Speicher ist zu 78 % voll").wait_for()
+    anders["protokoll"] = [{"name": "alt.mp4", "wann": 1_800_000_000, "grund": "voll"}]
+    geraete[0].hoch(("neu.txt", "text/plain", b"hallo"))
+    s.locator("#meldung", has_text="Automatisch gelöscht: „alt.mp4“").wait_for()
+    s.locator("#meldung").get_by_role("button", name="Meldung schließen").click()
+    geraete[0].datei("neu.txt").locator(".stern").click()
+    s.locator('.datei .stern[aria-pressed="true"]').wait_for()
+    assert s.locator("#meldung").is_hidden(), "einmal reicht"
+
+
+def test_a_folder_inside_itself_does_not_hang_the_page(geraete: tuple[Seite, Seite]) -> None:
+    """So etwas gibt es nicht. Kaeme es doch, soll „Verschieben“ nicht endlos laufen."""
+    tablet = geraete[0]
+    anders = _liste_faelschen(tablet)
+    anders["ordner"] = [{"id": "aaaaaaaaaaaa", "name": "Kreis", "in": ""},
+                        {"id": "aaaaaaaaaaaa", "name": "Kreis", "in": "aaaaaaaaaaaa"}]
+    tablet.hoch(("a.txt", "text/plain", b"hallo"))
+    tablet.fertig("a.txt")
+    tablet.datei("a.txt").locator(".haupt").click()
+    tablet.s.locator("#blatt").get_by_role("button", name="Verschieben").click()
+    tablet.s.locator(".ziele button", has_text="Kreis").wait_for()
+    assert tablet.s.locator(".ziele button").count() == 2
 
 
 def test_settings_and_logout_everywhere(geraete: tuple[Seite, Seite]) -> None:

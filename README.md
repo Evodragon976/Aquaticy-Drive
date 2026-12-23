@@ -49,15 +49,26 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 
 ## Grenzen im kostenlosen Vercel-Tarif
 
-Vercel gibt im Monat 1 GB Speicher, 2.000 Schreib- und 10.000 Lesezugriffe und 10 GB Übertragung
-frei. Wer darüber kommt, zahlt nichts, aber der Speicher ist dann bis zu 30 Tage gesperrt, und zwar
-für alle Konten. Drive bleibt beim Platz und beim Schreiben darunter: Es verteilt höchstens 930 MB
-und 1.600 Schreibvorgänge. Ein Foto kostet drei davon. Ist alles vergeben, gehen neue Uploads erst
-im nächsten Monat wieder. Herunterladen und Löschen geht weiter.
+Vercel gibt 1 GB Speicher frei und in 30 Tagen 2.000 Schreibzugriffe, 10.000 Lesezugriffe und
+10 GB Daten. Wer darüber kommt, zahlt nichts. Aber dann ist der Speicher 30 Tage gesperrt, und bei
+zu vielen Daten kann Vercel sogar **alle Projekte des Kontos** anhalten.
 
-Lesen und Übertragen zählt Drive nicht. Jeder kann ein Konto anlegen: Wer es darauf anlegt, kann
-diese Grenzen für alle aufbrauchen. Sind alle dabei, die du kennst, setze `DRIVE_KONTEN` auf `0`.
-Dann gibt es keine neuen Konten mehr.
+Darum zählt Drive alles mit und hört vorher auf: bei 930 MB, 1.600 Schreibzugriffen, 7.000
+Lesezugriffen und 8 GB Daten. Was das heißt:
+
+| Schritt | Kosten |
+|---|---|
+| Ein Foto (3 MB) hochladen | 3 Schreibzugriffe, rund 6 MB |
+| Ein Video (100 MB) hochladen | rund 30 Schreibzugriffe, 300 MB |
+| Eine Datei herunterladen | das Doppelte ihrer Größe |
+
+Zusammen reicht das in 30 Tagen für rund 500 Fotos. Oder für rund 16 Videos mit 100 MB, die einmal
+hoch und einmal herunter wandern. Ist alles aufgebraucht, nennt Drive den Tag, an dem es
+weitergeht. Seine Dateien sieht man immer, und löschen geht auch dann noch.
+
+Kein Konto bekommt alles: Ein Drittel bleibt für die, die noch wenig gebraucht haben. Trotzdem kann
+jeder ein Konto anlegen. Sind alle dabei, die du kennst, setze `DRIVE_KONTEN` auf `0`. Dann gibt es
+keine neuen Konten mehr.
 
 ## Auf Vercel einrichten
 
@@ -73,7 +84,9 @@ Dann gibt es keine neuen Konten mehr.
 | `DRIVE_KONTEN` | So viele Konten gibt es höchstens. Ohne Angabe: 50. `0`: keine neuen. |
 | `DRIVE_KONTO_MB` | Platz je Konto in MB. Ohne Angabe: 250. |
 | `DRIVE_SPEICHER_MB` | Größe des ganzen Speichers in MB. Ohne Angabe: 1000. |
-| `DRIVE_SCHREIBEN_MONAT` | Schreibvorgänge im Monat. Ohne Angabe: 1600. |
+| `DRIVE_SCHREIBEN_MONAT` | Schreibzugriffe in 30 Tagen. Ohne Angabe: 1600. |
+| `DRIVE_LESEN_MONAT` | Lesezugriffe in 30 Tagen. Ohne Angabe: 7000. |
+| `DRIVE_DATEN_GB` | Daten in 30 Tagen, in GB. Ohne Angabe: 8. |
 
 Die ersten zwei sind Pflicht, der Rest nur, wenn du etwas ändern willst.
 

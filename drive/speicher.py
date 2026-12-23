@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 import httpx
 
@@ -42,8 +42,15 @@ class Veraltet(SpeicherFehler):
     """Jemand anderes hat inzwischen geschrieben (oder die Datei gibt es schon)."""
 
 
+class Gelesen(NamedTuple):
+    daten: bytes
+    fassung: str
+    #: Kam aus dem Zwischenspeicher von Vercel -- das zaehlt nicht als Zugriff.
+    gratis: bool = False
+
+
 class Speicher(Protocol):
-    def lesen(self, pfad: str, *, frisch: bool = True) -> tuple[bytes, str] | None: ...
+    def lesen(self, pfad: str, *, frisch: bool = True) -> Gelesen | None: ...
 
     def schreiben(self, pfad: str, daten: bytes, *, nur_wenn: str | None = None,
                   neu: bool = False) -> str: ...
@@ -98,9 +105,9 @@ class Blob:
         return {"authorization": f"Bearer {token}", "x-api-version": API_VERSION,
                 "x-vercel-blob-store-id": kennung, **mehr}
 
-    def lesen(self, pfad: str, *, frisch: bool = True) -> tuple[bytes, str] | None:
-        """*frisch* umgeht den Zwischenspeicher von Vercel. Teile von Dateien aendern sich nie --
-        aus dem Zwischenspeicher zaehlen sie nicht als Zugriff (10.000 im Monat sind frei)."""
+    def lesen(self, pfad: str, *, frisch: bool = True) -> Gelesen | None:
+        """*frisch* umgeht den Zwischenspeicher von Vercel. Sonst ist die Antwort bis zu eine
+        Minute alt. Teile von Dateien aendern sich nie -- da reicht das immer."""
         token, kennung = self._zugang()
         antwort = self._senden(
             "GET", f"https://{kennung}.private.blob.vercel-storage.com/{pfad}",
@@ -110,7 +117,8 @@ class Blob:
             return None
         if antwort.status_code != 200:
             raise SpeicherFehler(f"Der Speicher antwortet mit HTTP {antwort.status_code}.")
-        return antwort.content, antwort.headers.get("etag", "")
+        return Gelesen(antwort.content, antwort.headers.get("etag", ""),
+                       antwort.headers.get("x-vercel-cache") == "HIT")
 
     def schreiben(self, pfad: str, daten: bytes, *, nur_wenn: str | None = None,
                   neu: bool = False) -> str:
@@ -180,19 +188,19 @@ class Ordner:
             raise SpeicherFehler("Ungültiger Pfad.")
         return self.wurzel / pfad
 
-    def lesen(self, pfad: str, *, frisch: bool = True) -> tuple[bytes, str] | None:
+    def lesen(self, pfad: str, *, frisch: bool = True) -> Gelesen | None:
         try:
             daten = self._pfad(pfad).read_bytes()
         except FileNotFoundError:
             return None
-        return daten, hashlib.sha256(daten).hexdigest()
+        return Gelesen(daten, hashlib.sha256(daten).hexdigest())
 
     def schreiben(self, pfad: str, daten: bytes, *, nur_wenn: str | None = None,
                   neu: bool = False) -> str:
         with _ORDNER_SPERRE:
             alt = self.lesen(pfad)
             if (neu and alt is not None) or (
-                    nur_wenn is not None and (alt is None or alt[1] != nur_wenn)):
+                    nur_wenn is not None and (alt is None or alt.fassung != nur_wenn)):
                 raise Veraltet("Der Stand hat sich inzwischen geändert.")
             ziel = self._pfad(pfad)
             ziel.parent.mkdir(parents=True, exist_ok=True)

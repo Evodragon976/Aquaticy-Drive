@@ -7,6 +7,7 @@ import io
 import json
 import threading
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 from wsgiref.util import setup_testing_defaults
 
@@ -82,11 +83,12 @@ class Geraet:
 
 @pytest.fixture(autouse=True)
 def umgebung(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from drive import clamav, konto, links
+    from drive import clamav, haushalt, konto, links
     from drive.gemeinsam import Bremse
 
     for name in ("VERCEL", "VERCEL_ENV", "BLOB_READ_WRITE_TOKEN", "BLOB_STORE_ID", "CLAMAV_URL",
-                 "DRIVE_KONTEN", "DRIVE_KONTO_MB", "DRIVE_SCHREIBEN_MONAT"):
+                 "DRIVE_KONTEN", "DRIVE_KONTO_MB", "DRIVE_SCHREIBEN_MONAT", "DRIVE_LESEN_MONAT",
+                 "DRIVE_DATEN_GB"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DRIVE_ORDNER", str(tmp_path / "speicher"))
     monkeypatch.setenv("DRIVE_SECRET", "t" * 48)
@@ -95,6 +97,7 @@ def umgebung(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(konto, "BREMSE", Bremse(8, 900))
     monkeypatch.setattr(konto, "BREMSE_NAME", Bremse(40, 900))
     monkeypatch.setattr(konto, "BREMSE_NEU", Bremse(5, 3600))
+    monkeypatch.setattr(haushalt, "_OHNE_KONTO", Bremse(10, 3600))
     monkeypatch.setattr(links, "_BESUCH", Bremse(120, 600))
     monkeypatch.setattr(links, "_RATEN", Bremse(8, 900))
     monkeypatch.setattr(links, "_RATEN_LINK", Bremse(60, 900))
@@ -127,23 +130,69 @@ def fremd() -> Geraet:
 
 @pytest.fixture
 def zugriffe(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
-    """Zaehlt, wie oft der Speicher gebraucht wird -- Vercel gibt nur eine feste Zahl frei."""
-    from drive import speicher
+    """Zaehlt wie Vercel: Schreiben, Lesen (aus dem Zwischenspeicher umsonst) und alle Bytes, die
+    aus dem Speicher oder zwischen Geraet und Drive fliessen."""
+    from drive import app, speicher
 
     zaehler: Counter[str] = Counter()
+    im_cdn: dict[str, str] = {}
     # Der Ordner liest beim Schreiben selbst nach, ob sich etwas geaendert hat -- das zaehlt nicht.
     drin = threading.local()
-    for name in ("schreiben", "lesen", "auflisten", "loeschen"):
-        echt = getattr(speicher.Ordner, name)
+    echt_lesen, echt_schreiben = speicher.Ordner.lesen, speicher.Ordner.schreiben
+    echt_app = app.app
 
-        def gezaehlt(self: Any, *a: Any, _name: str = name, _echt: Any = echt, **k: Any) -> Any:
-            if getattr(drin, "an", False):
-                return _echt(self, *a, **k)
-            zaehler[_name] += 1
-            drin.an = True
-            try:
-                return _echt(self, *a, **k)
-            finally:
-                drin.an = False
-        monkeypatch.setattr(speicher.Ordner, name, gezaehlt)
+    def lesen(self: Any, pfad: str, *, frisch: bool = True) -> Any:
+        gelesen = echt_lesen(self, pfad)
+        if getattr(drin, "an", False):
+            return gelesen
+        gratis = gelesen is not None and not frisch and im_cdn.get(pfad) == gelesen.fassung
+        zaehler["lesen"] += not gratis
+        if gelesen is None:
+            return None
+        if not frisch:
+            im_cdn[pfad] = gelesen.fassung
+        zaehler["daten"] += len(gelesen.daten)
+        return gelesen._replace(gratis=gratis)
+
+    def schreiben(self: Any, *a: Any, **k: Any) -> Any:
+        zaehler["schreiben"] += 1
+        drin.an = True
+        try:
+            return echt_schreiben(self, *a, **k)
+        finally:
+            drin.an = False
+
+    def gemessen(env: dict[str, Any], start: Any) -> Any:
+        zaehler["daten"] += int(env.get("CONTENT_LENGTH") or 0)
+        for stueck in echt_app(env, start):
+            zaehler["daten"] += len(stueck)
+            yield stueck
+    monkeypatch.setattr(speicher.Ordner, "lesen", lesen)
+    monkeypatch.setattr(speicher.Ordner, "schreiben", schreiben)
+    monkeypatch.setattr(app, "app", gemessen)
     return zaehler
+
+
+@pytest.fixture
+def cdn(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Ein Zwischenspeicher wie bei Vercel, der hinterherhinkt. Jeder Aufruf holt ihn auf den Stand
+    von jetzt."""
+    from drive import ablage, speicher
+
+    alt: dict[str, Any] = {}
+    echt = speicher.Ordner.lesen
+
+    def lesen(self: Any, pfad: str, *, frisch: bool = True) -> Any:
+        return echt(self, pfad) if frisch else alt.get(pfad)
+
+    def jetzt() -> None:
+        lager = speicher.holen()
+        alt.clear()
+        for pfad, _ in lager.auflisten(""):
+            gelesen = echt(lager, pfad)
+            assert gelesen
+            alt[pfad] = gelesen._replace(gratis=True)
+        ablage._MERKER.clear()  # und kein Server erinnert sich an etwas
+    monkeypatch.setattr(speicher.Ordner, "lesen", lesen)
+    jetzt()
+    return jetzt

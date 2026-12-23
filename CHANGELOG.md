@@ -11,6 +11,7 @@ Die erste Fassung.
 - Aquaticy Standard und Max fassen Dateien zusammen und beantworten Fragen dazu.
 - Der Speicher räumt sich selbst auf: nach einer Frist und ab 80 %. Favoriten bleiben.
 - Als App für Handy und Tablet, hell oder mit schwarzem Hintergrund.
+- Drive zählt mit, was es bei Vercel verbraucht, und hört auf, bevor Vercel etwas sperrt.
 
 Noch am ersten Tag behoben:
 
@@ -20,5 +21,7 @@ Noch am ersten Tag behoben:
 - `bytes=-0` bekam eine leere Antwort mit ungültigem Bereich statt des Fehlers 416.
 - „Das ist Daten (JSON).“ heißt jetzt „Das ist eine Datei mit Daten (JSON).“
 - Beim Löschen eines Ordners verschwand die Rückfrage, bevor man sie bestätigen konnte.
+- War schon eine Meldung zu sehen, kam der Hinweis auf automatisch gelöschte Dateien nicht.
+- Ein einzelnes beschädigtes Konto hielt das nächtliche Aufräumen für alle an.
 - Playwright fehlte in den Entwickler-Paketen. Die Oberfläche blieb dadurch ungeprüft, ohne dass
   es auffiel.

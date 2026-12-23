@@ -13,6 +13,9 @@ import json
 import os
 import re
 import sys
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 from http import HTTPStatus
@@ -23,6 +26,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from drive import __version__, ablage, assistent, konto, krypto, links, speicher
 from drive.gemeinsam import Fehler, Stand
+from drive.haushalt import Aufgebraucht
 
 Umgebung = dict[str, Any]
 Start = Callable[..., Any]
@@ -193,6 +197,11 @@ def _konto_loeschen(anfrage: Anfrage) -> Antwort:
 
 
 def _liste(anfrage: Anfrage) -> Antwort:
+    """``?still=17``: Die App schaut nur nebenbei nach. Hat sie Stand 17 schon, reicht das."""
+    still = anfrage.fragen.get("still", "")
+    nr = ablage.nummer(anfrage.stand)
+    if re.fullmatch(r"\d{1,12}", still) and nr <= int(still):
+        return _json({"nr": nr})
     return _json({**ablage.ansicht(anfrage.stand),
                   "links": links.ansicht(anfrage.konto, anfrage.stand)})
 
@@ -277,15 +286,42 @@ def _teilen(anfrage: Anfrage) -> Antwort:
     raise Fehler("Das kenne ich nicht.")
 
 
+#: Zuletzt geoeffnete Dokumente: Wer mehrere Fragen stellt, wartet nur beim ersten Mal, und die
+#: Datei muss nicht jedes Mal neu aus dem Speicher kommen.
+_DOKUMENTE: OrderedDict[tuple[str, str], tuple[float, Any]] = OrderedDict()
+_SPERRE = threading.Lock()
+
+
+def _dokument(wer: str, kennung: str, datei: dict[str, Any]) -> Any:
+    from drive import lesen
+
+    # Der Inhalt einer Datei aendert sich nie. Wer sie sehen darf, hat ``_lesen`` schon geprueft.
+    schluessel = (kennung, datei["name"].rpartition(".")[2])
+    with _SPERRE:
+        seit, dok = _DOKUMENTE.get(schluessel, (0.0, None))
+    if dok is None or time.monotonic() - seit > 600:
+        try:
+            dok = lesen.oeffnen(datei["name"], ablage.ganz(wer, kennung, datei))
+        except lesen.NichtLesbar as exc:
+            dok = str(exc)
+    with _SPERRE:
+        _DOKUMENTE[schluessel] = (time.monotonic(), dok)
+        _DOKUMENTE.move_to_end(schluessel)
+        while len(_DOKUMENTE) > 4:
+            _DOKUMENTE.popitem(last=False)
+    if isinstance(dok, str):
+        raise lesen.NichtLesbar(dok)
+    return dok
+
+
 def _lesen(anfrage: Anfrage) -> Antwort:
     from drive import lesen
 
     d = anfrage.json()
     kennung = _kennung(d.get("id"))
     datei = ablage.datei_holen(anfrage.konto, kennung)
-    daten = ablage.ganz(kennung, datei)
     try:
-        dok = lesen.oeffnen(datei["name"], daten)
+        dok = _dokument(anfrage.konto, kennung, datei)
     except lesen.NichtLesbar as exc:
         return _json({"bloecke": [{"art": "hinweis", "text": str(exc)}]})
     if d.get("was") == "text":
@@ -301,7 +337,7 @@ def _lesen(anfrage: Anfrage) -> Antwort:
     frage = " ".join(str(d.get("frage") or "").split())[:500]
     if frage:
         return _json(assistent.antworten(dok, modell, frage))
-    return _json(assistent.zusammenfassen(datei["name"], dok, modell, len(daten)))
+    return _json(assistent.zusammenfassen(datei["name"], dok, modell, int(datei["groesse"])))
 
 
 def _bereich(text: str, groesse: int) -> tuple[int, int] | None:
@@ -324,10 +360,11 @@ def _datei(anfrage: Anfrage, kennung: str) -> Antwort:
     if datei["schutz"]["stufe"] != "sauber" and "trotzdem" not in anfrage.fragen:
         raise Fehler("Ai-guard rät zur Vorsicht. Bestätige das Herunterladen in der App.", 409)
     zeigen = "zeigen" in anfrage.fragen and datei["mime"] != "application/octet-stream"
-    return _ausliefern(anfrage, kennung, datei, zeigen)
+    return _ausliefern(anfrage, anfrage.konto, kennung, datei, zeigen)
 
 
-def _ausliefern(anfrage: Anfrage, kennung: str, datei: dict[str, Any], zeigen: bool) -> Antwort:
+def _ausliefern(anfrage: Anfrage, wer: str, kennung: str, datei: dict[str, Any],
+                zeigen: bool) -> Antwort:
     groesse = int(datei["groesse"])
     # Einen Bereich gibt es nur bei GET (RFC 9110, 14.2).
     bereich = _bereich(anfrage.kopf("range"), groesse) if anfrage.methode == "GET" else None
@@ -349,15 +386,16 @@ def _ausliefern(anfrage: Anfrage, kennung: str, datei: dict[str, Any], zeigen: b
         kopf.append(("Content-Range", f"bytes {von}-{bis}/{groesse}"))
     if anfrage.methode == "HEAD":
         return Antwort(200, kopf)
-    return Antwort(206 if bereich else 200, kopf, ablage.inhalt(kennung, datei, von, bis))
+    return Antwort(206 if bereich else 200, kopf,
+                   ablage.liefern(wer, kennung, datei, von, bis, stueckweise=bool(bereich)))
 
 
 def _vorschau(anfrage: Anfrage, kennung: str) -> Antwort:
-    return _bild(kennung, ablage.datei_holen(anfrage.konto, kennung))
+    return _bild(anfrage.konto, kennung, ablage.datei_holen(anfrage.konto, kennung))
 
 
-def _bild(kennung: str, datei: dict[str, Any]) -> Antwort:
-    bild = ablage.vorschau(kennung, datei)
+def _bild(wer: str, kennung: str, datei: dict[str, Any]) -> Antwort:
+    bild = ablage.vorschau(wer, kennung, datei)
     if not bild:
         raise Fehler("Dazu gibt es kein Bild.", 404)
     typ = "image/webp" if bild[:4] == b"RIFF" else "image/jpeg"
@@ -377,10 +415,21 @@ def _geteilt_holen(anfrage: Anfrage) -> Antwort:
 
 
 def _geteilte_datei(anfrage: Anfrage, was: str, karte: str) -> Antwort:
-    if was == "bild":
-        return _bild(*links.einloesen("linkbild", karte, anfrage.ip))
-    kennung, datei = links.einloesen("linkdatei", karte, anfrage.ip)
-    return _ausliefern(anfrage, kennung, datei, zeigen=False)
+    try:
+        if was == "bild":
+            return _bild(*links.einloesen("linkbild", karte, anfrage.ip))
+        wer, kennung, datei = links.einloesen("linkdatei", karte, anfrage.ip)
+        antwort = _ausliefern(anfrage, wer, kennung, datei, zeigen=False)
+    except Aufgebraucht as exc:
+        raise Fehler(links.PAUSE, 503) from exc
+    antwort.inhalt = _mitgezaehlt(antwort.inhalt, karte, int(datei["groesse"]))
+    return antwort
+
+
+def _mitgezaehlt(stuecke: Iterable[bytes], karte: str, groesse: int) -> Iterable[bytes]:
+    for stueck in stuecke:
+        links.geholt(karte, len(stueck), groesse)
+        yield stueck
 
 
 #: Alles, was ohne Anmeldung geht. ``tests/test_seite.py`` haelt diese Liste fest.
@@ -426,7 +475,8 @@ def _api(anfrage: Anfrage) -> Antwort:
     geteilt = re.fullmatch(r"/api/geteilt/(datei|bild)/([\w.-]{20,1500})", anfrage.pfad, re.ASCII)
     if geteilt and anfrage.methode in ("GET", "HEAD"):
         return _geteilte_datei(anfrage, geteilt[1], geteilt[2])
-    gefunden = konto.angemeldet(anfrage.keks, frisch=weg == ("GET", "/api/liste"))
+    wie = "nebenbei" if "still" in anfrage.fragen else "frisch"
+    gefunden = konto.angemeldet(anfrage.keks, wie if weg == ("GET", "/api/liste") else "")
     if gefunden is None:
         raise Fehler("Melde dich zuerst an.", 401)
     anfrage.konto, anfrage.stand = gefunden

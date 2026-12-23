@@ -84,6 +84,13 @@ def wecken() -> None:
     threading.Thread(target=rufen, daemon=True).start()
 
 
+def kosten(groesse: int) -> tuple[int, int]:
+    """Lesezugriffe und Bytes fuer eine Pruefung: Grosse Dateien holt sich der Dienst selbst."""
+    if not _basis():
+        return 0, 0
+    return (0, groesse) if groesse <= DIREKT else (groesse // DIREKT + 1, 2 * groesse)
+
+
 def pruefen(kennung: str, datei: dict[str, Any], daten: bytes) -> tuple[str, str, str]:
     """Returns: (Ergebnis, Name des Virus, Tag der Signaturen). Ergebnis: sauber, fund, offen."""
     global _wach_seit

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from drive import ablage, krypto, links
+from drive import ablage, haushalt, krypto, links
 from tests.conftest import Geraet
 
 
@@ -72,6 +73,45 @@ def test_several_files_in_one_link(tablet: Geraet, gast: Geraet) -> None:
 def test_only_the_shared_files_can_be_fetched(tablet: Geraet, gast: Geraet, nr: Any) -> None:
     marke = _teilen(tablet, tablet.hoch("a.txt", b"abc")["id"])
     assert not _holen(gast, marke, nr) and gast.status == 404
+
+
+def test_one_download_is_not_good_for_many(tablet: Geraet, gast: Geraet) -> None:
+    """Die Adresse aus einem Link gilt eine halbe Stunde. Wer sie weitergibt, soll damit nicht
+    beliebig viele versorgen -- ein abgebrochener Download laesst sich aber fortsetzen."""
+    inhalt = b"x" * 30_000
+    weg = _holen(gast, _teilen(tablet, tablet.hoch("a.bin", inhalt)["id"], mal=1))
+    assert gast.ruf("GET", weg, range="bytes=0-9999") == inhalt[:10_000]
+    assert gast.ruf("GET", weg, range="bytes=10000-") == inhalt[10_000:]
+    assert gast.ruf("GET", weg) == gast.ruf("GET", weg) == inhalt
+    gast.json("GET", weg)
+    assert gast.status == 410
+
+
+def test_a_link_works_at_once_and_ends_at_once(
+        tablet: Geraet, gast: Geraet, cdn: Callable[[], None]) -> None:
+    """Auch wenn der Zwischenspeicher von Vercel noch den alten Stand hat."""
+    kennung = tablet.hoch("a.txt", b"abc")["id"]
+    cdn()
+    marke = _teilen(tablet, kennung)
+    ablage._MERKER.clear()
+    assert _oeffnen(gast, marke)["dateien"], "eben erst angelegt"
+    cdn()
+    tablet.json("POST", "/api/teilen", {"tat": "loeschen", "id": tablet.liste()["links"][0]["id"]})
+    ablage._MERKER.clear()
+    assert not _holen(gast, marke) and gast.status == 404, "geloescht: kein Download mehr"
+
+
+def test_strangers_do_not_learn_about_the_limits_of_an_account(
+        tablet: Geraet, gast: Geraet, monkeypatch: pytest.MonkeyPatch) -> None:
+    marke = _teilen(tablet, tablet.hoch("a.bin", b"x" * 6_000_000)["id"])
+    weg = _holen(gast, marke)
+    monkeypatch.setattr("drive.haushalt.grenzen", lambda reserve=False: [0, 0, 0])
+    monkeypatch.setattr(ablage, "TOLERANZ", (0, 0, 0))
+    for versuch in (lambda: gast.json("GET", weg), lambda: gast.json(
+            "POST", "/api/geteilt/holen", {"marke": marke, "nr": 0})):
+        haushalt.zaehlen(tablet.wer, 99, 99, 99_000_000)
+        antwort = versuch()
+        assert gast.status == 503 and "gerade nicht erreichbar" in antwort["fehler"]
 
 
 def test_a_link_ends_after_its_days(tablet: Geraet, gast: Geraet,

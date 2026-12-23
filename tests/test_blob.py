@@ -19,6 +19,8 @@ class Vercel:
         self.fassung = 0
         self.stoerungen: list[int] = []
         self.anfragen: list[httpx.Request] = []
+        #: Der Zwischenspeicher: Er merkt sich jede Antwort, bis der Test ihn leert.
+        self.cdn: dict[str, tuple[bytes, str]] = {}
 
     def __call__(self, r: httpx.Request) -> httpx.Response:
         self.anfragen.append(r)
@@ -26,12 +28,19 @@ class Vercel:
         if self.stoerungen:
             return httpx.Response(self.stoerungen.pop(0))
         if r.url.host == "abc123.private.blob.vercel-storage.com":
-            assert r.method == "GET" and r.url.params["cache"] == "0"
+            assert r.method == "GET" and r.url.params.get("cache", "0") == "0"
             pfad = r.url.path[1:]
+            if "cache" not in r.url.params and pfad in self.cdn:
+                inhalt, etag = self.cdn[pfad]
+                return httpx.Response(200, content=inhalt, headers={
+                    "etag": etag, "x-vercel-cache": "HIT"})
             if pfad not in self.dateien:
                 return httpx.Response(404)
-            return httpx.Response(200, content=self.dateien[pfad],
-                                  headers={"etag": f'"{self.fassung}"'})
+            etag = f'"{self.fassung}"'
+            if "cache" not in r.url.params:
+                self.cdn[pfad] = (self.dateien[pfad], etag)
+            return httpx.Response(200, content=self.dateien[pfad], headers={
+                "etag": etag, "x-vercel-cache": "MISS"})
         assert r.url.host == "vercel.com" and r.url.path.startswith("/api/blob")
         assert r.headers["x-api-version"] == "13"
         assert r.headers["x-vercel-blob-store-id"] == "AbC123"
@@ -93,6 +102,20 @@ def test_two_devices_cannot_overwrite_each_other(vercel: Vercel) -> None:
     with pytest.raises(Veraltet):
         blob.schreiben("drive/index", b"drei", nur_wenn=gelesen[1])
     assert vercel.dateien["drive/index"] == b"zwei"
+
+
+def test_only_answers_from_the_cache_are_free(vercel: Vercel) -> None:
+    """Danach zaehlt Drive mit -- und wer den neuesten Stand braucht, bekommt nie einen alten."""
+    blob = _blob(vercel)
+    blob.schreiben("drive/a", b"alt")
+    erst = blob.lesen("drive/a", frisch=False)
+    assert erst and (erst.daten, erst.gratis) == (b"alt", False)
+    blob.schreiben("drive/a", b"neu")
+    gemerkt, genau = blob.lesen("drive/a", frisch=False), blob.lesen("drive/a")
+    assert gemerkt and (gemerkt.daten, gemerkt.gratis) == (b"alt", True)
+    assert genau and (genau.daten, genau.gratis) == (b"neu", False)
+    with pytest.raises(Veraltet):  # Auf einem alten Stand laesst sich nichts aufbauen.
+        blob.schreiben("drive/a", b"darauf", nur_wenn=gemerkt.fassung)
 
 
 def test_short_outages_are_repeated_long_ones_reported(vercel: Vercel) -> None:

@@ -32,4 +32,5 @@ def app(env: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[byt
     start_response("200 OK", [("Content-Type", "application/octet-stream"),
                               ("Content-Length", str(groesse)), ("Cache-Control", "no-store"),
                               ("X-Content-Type-Options", "nosniff")])
-    return ablage.inhalt(kennung, {"groesse": groesse, "pruef": summen}, frisch=True)
+    # Was das verbraucht, hat Drive schon beim Konto gebucht (``clamav.kosten``).
+    return ablage.inhalt(speicher.holen(), kennung, {"groesse": groesse, "pruef": summen})

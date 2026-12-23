@@ -17,6 +17,7 @@ import hashlib
 import json
 import re
 import secrets
+import sys
 import threading
 import time
 import unicodedata
@@ -28,6 +29,7 @@ from typing import Any, TypeVar
 from drive import aiguard, clamav, haushalt, krypto, speicher
 from drive.arten import art_von, mime_von
 from drive.gemeinsam import TAG, Bremse, Fehler, Stand, wurzel
+from drive.haushalt import Aufgebraucht, Lager, Verbrauch
 
 T = TypeVar("T")
 
@@ -45,6 +47,18 @@ PROTOKOLL = 60
 #: So lange (Sekunden) reicht zum Anmelden und Nachsehen ein gemerktes Verzeichnis. Vercel gibt im
 #: Monat 10.000 Lesezugriffe frei -- fuenfzig Vorschaubilder sollen nicht fuenfzig davon kosten.
 FRISCH = 15.0
+#: Fuer Nebensachen darf es etwas aelter sein (``nebenbei``).
+FRISCH_GENUG = 40.0
+#: So viel darf ein Konto verbrauchen (Schreib-, Lesezugriffe, Bytes), bevor es im Verzeichnis
+#: stehen muss. Endet dieser Server vorher, fehlt hoechstens das in der Rechnung.
+TOLERANZ = (30, 40, 10_000_000)
+#: Wird der Verbrauch eigens gebucht, dann gleich mit etwas Vorrat: Das kostet einen Zugriff.
+VORRAT = (0, 40, 20_000_000)
+#: Ein Video fragt nach "allem ab hier" und bricht meist bald ab. Darum meldet Drive dafuer immer
+#: nur so viele Teile an.
+VORAUS = (3, 10)
+#: Nach so vielen ruhigen Tagen gibt der Haushalt Zugesichertes, aber Ungenutztes wieder frei.
+RUHIG = 3
 #: Ein Upload, der laenger still steht, zaehlt nicht mehr als laufend.
 OFFEN_SEKUNDEN = 3600
 MAX_OFFEN = 3 * MAX_DATEI
@@ -61,13 +75,20 @@ def grenze() -> int:
 
 def leer() -> Stand:
     return {"v": 1, "konto": None, "einst": {"tage": 90}, "ordner": {}, "dateien": {},
-            "protokoll": [], "links": {}}
+            "protokoll": [], "links": {}, "zaehler": {
+                "a": haushalt.abschnitt(), "tag": haushalt.heute(), "platz": 0, "v": [0, 0, 0],
+                "zusage": list(haushalt.STUFEN)}}
 
 
 # -- Verzeichnis --------------------------------------------------------------------------------
 
-_MERKER: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
+#: Konto -> (Inhalt, Fassung, laufende Nummer, Zaehler, seit wann gemerkt).
+_MERKER: OrderedDict[str, tuple[bytes, str, int, dict[str, Any], float]] = OrderedDict()
+_REIHEN: dict[str, threading.RLock] = {}
 _SPERRE = threading.Lock()
+#: So oft in der Stunde loest ein geteilter Link einen echten Zugriff aus. Sonst reicht der
+#: Zwischenspeicher von Vercel.
+_FREMD = Bremse(20, 3600)
 
 
 def _pfad(wer: str) -> str:
@@ -76,47 +97,96 @@ def _pfad(wer: str) -> str:
     return "k/" + wer
 
 
-def _merken(wer: str, text: bytes, fassung: str) -> None:
+def nummer(stand: Stand) -> int:
+    """Zaehlt mit jeder Aenderung hoch. So erkennt jeder den neueren Stand."""
+    return int(stand.get("nr", 0))
+
+
+def _vergessen(wer: str) -> None:
     with _SPERRE:
         _MERKER.pop(wer, None)
-        if fassung:
-            _MERKER[wer] = (text, fassung, time.monotonic())
-            while len(_MERKER) > 30:
-                _MERKER.popitem(last=False)
 
 
-def _gemerkt(wer: str) -> tuple[Stand, str] | None:
+def _merken(wer: str, text: bytes, fassung: str, stand: Stand) -> None:
+    if not fassung:  # Vercel hat sie nicht genannt -- dann lieber noch einmal nachlesen.
+        _vergessen(wer)
+        return
+    nr = nummer(stand)
+    with _SPERRE:
+        if wer in _MERKER and _MERKER[wer][2] > nr:  # aus dem Zwischenspeicher, laengst ueberholt
+            return
+        _MERKER[wer] = (text, fassung, nr, _zaehler(stand), time.monotonic())
+        _MERKER.move_to_end(wer)
+        while len(_MERKER) > 30:
+            _MERKER.popitem(last=False)
+
+
+def _gemerkt(wer: str, alter: float = FRISCH) -> tuple[Stand, str] | None:
     with _SPERRE:
         eintrag = _MERKER.get(wer)
-    if eintrag is None or time.monotonic() - eintrag[2] > FRISCH:
+    if eintrag is None or time.monotonic() - eintrag[4] > alter:
         return None
     return json.loads(eintrag[0]), eintrag[1]
 
 
-def laden(wer: str) -> tuple[Stand, str]:
-    """Das Verzeichnis eines Kontos, frisch aus dem Speicher, und seine Fassung."""
+def _holen(wer: str, *, frisch: bool = True) -> tuple[Stand, str]:
     pfad = _pfad(wer)
-    _LESEN.zugriff(wer)
-    gelesen = speicher.holen().lesen(wurzel() + pfad)
+    gelesen = speicher.holen().lesen(wurzel() + pfad, frisch=frisch)
     if gelesen is None:
-        _merken(wer, b"", "")
+        _vergessen(wer)
         raise Fehler("Dieses Konto gibt es nicht mehr.", 401)
-    text = krypto.auf(gelesen[0], pfad)
+    haushalt.zaehlen(wer, lesen=not gelesen.gratis, daten=len(gelesen.daten))
+    text = krypto.auf(gelesen.daten, pfad)
     stand = json.loads(text)
     if not isinstance(stand, dict) or stand.get("v") != 1:
         raise speicher.SpeicherFehler("Das Verzeichnis hat ein unbekanntes Format.")
-    _merken(wer, text, gelesen[1])
-    return stand, gelesen[1]
+    _merken(wer, text, gelesen.fassung, stand)
+    bekannt = None if frisch else _gemerkt(wer, float("inf"))
+    if bekannt and nummer(bekannt[0]) > nummer(stand):  # Was hier geschrieben wurde, ist neuer.
+        return bekannt
+    return stand, gelesen.fassung
 
 
-def nachsehen(wer: str, tun: Callable[[Stand], T]) -> T:
-    """Liest etwas nach. Fehlt es im gemerkten Stand, schaut es noch einmal frisch nach."""
-    gemerkt = _gemerkt(wer)
+def laden(wer: str) -> tuple[Stand, str]:
+    """Das Verzeichnis eines Kontos und seine Fassung, frisch aus dem Speicher.
+
+    Hat das Konto nichts mehr uebrig, kommt es aus dem Zwischenspeicher von Vercel: So sieht man
+    seine Dateien immer und kann sie loeschen.
+    """
+    _LESEN.zugriff(wer)
+    try:
+        _sichern(wer, [0, 1, 0])
+    except Aufgebraucht:
+        return _holen(wer, frisch=False)
+    return _holen(wer)
+
+
+def nebenbei(wer: str, alter: float = FRISCH_GENUG) -> Stand:
+    """Das Verzeichnis, wie es sich dieser Server oder Vercel gemerkt hat: bis zu eine Minute alt,
+    dafuer fast immer kostenlos. Fuer alles, was das Konto nicht gerade selbst angestossen hat."""
+    gemerkt = _gemerkt(wer, alter)
     if gemerkt:
+        return gemerkt[0]
+    _LESEN.zugriff(wer)
+    return _holen(wer, frisch=False)[0]
+
+
+def nachsehen(wer: str, tun: Callable[[Stand], T], *, fremd: bool = False) -> T:
+    """Liest etwas nach. Fehlt es im gemerkten Stand, schaut es noch einmal frisch nach.
+
+    *fremd*: Das loest jemand ohne Anmeldung aus (ein geteilter Link).
+    """
+    gemerkt = _gemerkt(wer)
+    stand = nebenbei(wer) if fremd else gemerkt[0] if gemerkt else None
+    if stand:
         try:
-            return tun(gemerkt[0])
-        except Fehler:
-            pass
+            return tun(stand)
+        except Fehler as exc:
+            if fremd:
+                try:
+                    _FREMD.zugriff(wer)
+                except Fehler:
+                    raise exc from None
     return tun(laden(wer)[0])
 
 
@@ -127,42 +197,67 @@ def _packen(stand: Stand) -> bytes:
 def anlegen(wer: str, stand: Stand) -> None:
     text = _packen(stand)
     pfad = _pfad(wer)
-    _merken(wer, text, speicher.holen().schreiben(wurzel() + pfad, krypto.zu(text, pfad), neu=True))
+    fassung = speicher.holen().schreiben(wurzel() + pfad, krypto.zu(text, pfad), neu=True)
+    _merken(wer, text, fassung, stand)
 
 
-def aendern(wer: str, tun: Callable[[Stand], T], *, kosten: int = 0, frei: bool = False) -> T:
+def _reihe(wer: str) -> threading.RLock:
+    """In einem Server aendert immer nur einer das Verzeichnis. Das spart vergebliche Versuche."""
+    with _SPERRE:
+        return _REIHEN.setdefault(wer, threading.RLock())
+
+
+def aendern(wer: str, tun: Callable[[Stand], T], *, frei: bool = False,
+            vorab: Verbrauch | None = None) -> T:
     """Aendert das Verzeichnis. Hat inzwischen jemand geschrieben, beginnt es von vorn.
 
-    *kosten*: Schreibvorgaenge, die sonst noch dazugehoeren (Teile einer Datei). *frei*: geht auch,
-    wenn das Konto fuer diesen Monat nichts mehr uebrig hat (Loeschen).
+    *frei*: geht auch, wenn das Konto sonst nichts mehr uebrig hat (Loeschen). *vorab*: bucht
+    Verbrauch, der gleich folgt.
     """
     pfad = _pfad(wer)
     _SCHREIBEN.zugriff(wer)
-    # Der Stand aus der Anmeldung reicht fuer den ersten Versuch: Geschrieben wird nur, wenn er
-    # noch gilt.
-    gemerkt = _gemerkt(wer)
-    for versuch in range(8):
-        stand, fassung = gemerkt or laden(wer)
-        try:
-            ergebnis = tun(stand)
-        except Fehler:
-            if gemerkt is None:
-                raise
-            gemerkt = None  # Vielleicht war nur der gemerkte Stand zu alt.
-            continue
-        _links_pflegen(stand)
-        _buchen(wer, stand, 1 + kosten, frei)
-        text = _packen(stand)
-        try:
-            neu = speicher.holen().schreiben(wurzel() + pfad, krypto.zu(text, pfad),
-                                             nur_wenn=fassung)
-        except speicher.Veraltet:
-            if gemerkt is None:
-                time.sleep((50 + secrets.randbelow(200)) / 1000 * (versuch + 1))
-            gemerkt = None
-            continue
-        _merken(wer, text, neu)
-        return ergebnis
+    gleich = vorab or [0, 0, 0]
+    with _reihe(wer):
+        # Der Stand aus der Anmeldung reicht fuer den ersten Versuch: Geschrieben wird nur, wenn
+        # er noch gilt.
+        gemerkt = _gemerkt(wer)
+        if gemerkt is None and haushalt.knapp(wer):
+            gemerkt = _holen(wer, frisch=False)
+        for versuch in range(8):
+            stand, fassung = gemerkt or _holen(wer)
+            vorher = _packen(stand)
+            try:
+                ergebnis = tun(stand)
+            except Fehler:
+                if gemerkt is None:
+                    raise
+                gemerkt = None  # Vielleicht war nur der gemerkte Stand zu alt.
+                continue
+            _links_pflegen(stand)
+            if vorab is None and _packen(stand) == vorher and _im_rahmen(wer):
+                if gemerkt is None:
+                    return ergebnis  # Es gibt nichts zu aendern.
+                gemerkt = None
+                continue
+            bisher = haushalt.entnehmen(wer)
+            try:
+                _buchen(wer, stand, [a + b for a, b in zip(bisher, gleich, strict=True)], frei)
+                stand["nr"] = nummer(stand) + 1
+                text = _packen(stand)
+                neu = speicher.holen().schreiben(wurzel() + pfad, krypto.zu(text, pfad),
+                                                 nur_wenn=fassung)
+            except Exception as exc:
+                haushalt.zaehlen(wer, *bisher)  # steht noch nirgends
+                if not isinstance(exc, speicher.Veraltet):
+                    raise
+                haushalt.zaehlen(wer, schreiben=1)  # auch ein vergeblicher Versuch zaehlt
+                if gemerkt is None:
+                    time.sleep((50 + secrets.randbelow(200)) / 1000 * (versuch + 1))
+                gemerkt = None
+                continue
+            haushalt.zaehlen(wer, *(-n for n in gleich))
+            _merken(wer, text, neu, stand)
+            return ergebnis
     raise Fehler("Gerade ändern zu viele Geräte gleichzeitig etwas. Versuch es gleich noch "
                  "einmal.", 409)
 
@@ -180,36 +275,68 @@ def belegt(stand: Stand) -> int:
     return sum(int(d["groesse"]) + int(d.get("vorschau") or 0) for d in stand["dateien"].values())
 
 
-# -- Platz und Schreibvorgaenge (siehe haushalt) ------------------------------------------------
+# -- Platz und Verbrauch (siehe haushalt) ---------------------------------------------------------
 
 def _zaehler(stand: Stand) -> dict[str, Any]:
-    zaehler: dict[str, Any] = stand.setdefault(
-        "zaehler", {"tag": "", "benutzt": 0, "platz": 0, "schreiben": 0})
-    if zaehler["tag"][:7] != haushalt.heute()[:7]:
-        zaehler.update(tag="", benutzt=0, schreiben=0)
+    """Was das Konto im laufenden Abschnitt verbraucht hat und was ihm zugesichert ist."""
+    zaehler: dict[str, Any] = stand.get("zaehler") or {"platz": 0, "tag": 0, "a": 0}
+    if zaehler["a"] != haushalt.abschnitt():
+        zaehler = {**zaehler, "a": haushalt.abschnitt(), "v": [0, 0, 0], "zusage": [0, 0, 0]}
     return zaehler
 
 
-def _reicht(zaehler: dict[str, Any], platz: int, schreiben: int) -> bool:
-    """Die Zusage gilt einen Tag -- nachts gibt der Haushalt Ungenutztes wieder frei."""
-    return bool(zaehler["tag"] == haushalt.heute() and platz <= zaehler["platz"]
-                and schreiben <= zaehler["schreiben"])
+def _reicht(zaehler: dict[str, Any], platz: int, verbrauch: Verbrauch) -> bool:
+    """Der Platz ist fuer heute zugesagt, der Verbrauch, bis das Konto ein paar Tage ruht."""
+    ruht = haushalt.heute() - zaehler["tag"]
+    return bool((platz == 0 or (ruht == 0 and platz <= zaehler["platz"])) and ruht < RUHIG
+                and all(a <= b for a, b in zip(verbrauch, zaehler["zusage"], strict=True)))
 
 
-def _buchen(wer: str, stand: Stand, anzahl: int, frei: bool) -> None:
-    zaehler = _zaehler(stand)
-    zaehler["benutzt"] += anzahl
-    if _reicht(zaehler, belegt(stand), zaehler["benutzt"]):
+def _buchen(wer: str, stand: Stand, menge: Verbrauch, frei: bool) -> None:
+    """Schreibt den Verbrauch in das Verzeichnis -- samt dem Schreiben, das gleich folgt."""
+    zaehler = dict(_zaehler(stand))
+    verbrauch = [a + b for a, b in zip(zaehler["v"], menge, strict=True)]
+    verbrauch[0] += 1
+    if not _reicht(zaehler, belegt(stand), verbrauch):
+        zaehler["platz"], zaehler["zusage"] = haushalt.reservieren(
+            wer, belegt(stand), verbrauch, reserve=frei)
+    stand["zaehler"] = {**zaehler, "v": verbrauch, "tag": haushalt.heute()}
+
+
+def _im_rahmen(wer: str, menge: Verbrauch | None = None) -> bool:
+    """Darf das noch ungebucht bleiben?"""
+    return all(a + b <= c for a, b, c in zip(haushalt.offen(wer), menge or [0, 0, 0], TOLERANZ,
+                                             strict=True))
+
+
+def _zugesagt(wer: str, menge: Verbrauch) -> bool:
+    """Reicht, was dem Konto zugesichert ist? Das steht auch in einem aelteren Verzeichnis."""
+    with _SPERRE:
+        eintrag = _MERKER.get(wer)
+    if eintrag is None:  # Noch nie gesehen: Dann entscheidet die erste Buchung.
+        return True
+    zaehler = eintrag[3]
+    bedarf = [sum(n) for n in zip(zaehler["v"], haushalt.offen(wer), menge, strict=True)]
+    return zaehler["a"] == haushalt.abschnitt() and _reicht(zaehler, 0, bedarf)
+
+
+def _sichern(wer: str, menge: Verbrauch) -> None:
+    """Sorgt dafuer, dass das Konto so viel verbrauchen darf -- sonst ``Aufgebraucht``."""
+    if _im_rahmen(wer, menge) and _zugesagt(wer, menge):
         return
-    try:
-        platz, schreiben = haushalt.reservieren(wer, belegt(stand), zaehler["benutzt"] + 1)
-    except Fehler as exc:
-        if frei and exc.status != 401:
-            zaehler["tag"] = zaehler["tag"] or haushalt.heute()[:7]
-            return
-        raise
-    zaehler.update(tag=haushalt.heute(), platz=platz, schreiben=schreiben,
-                   benutzt=zaehler["benutzt"] + 1)
+    with _reihe(wer):
+        if not (_im_rahmen(wer, menge) and _zugesagt(wer, menge)):
+            aendern(wer, lambda stand: None,
+                    vorab=[a + b for a, b in zip(menge, VORRAT, strict=True)])
+
+
+def anmelden(wer: str, schreiben: int, lesen: int, daten: int) -> None:
+    """Zaehlt Verbrauch, *bevor* er passiert. So kommen auch hundert Anfragen auf einmal nicht an
+    der Grenze vorbei. Wer doch weniger braucht, zaehlt hinterher zurueck."""
+    menge = [schreiben, lesen, daten]
+    with _reihe(wer):
+        _sichern(wer, menge)
+        haushalt.zaehlen(wer, *menge)
 
 
 # -- Namen und Ordner -----------------------------------------------------------------------------
@@ -403,8 +530,20 @@ def pruefsummen(daten: bytes) -> list[str]:
     return [_summe(daten[i:i + TEIL]) for i in range(0, len(daten), TEIL)]
 
 
-def inhalt(kennung: str, datei: dict[str, Any], von: int = 0, bis: int | None = None, *,
-           frisch: bool = False) -> Iterator[bytes]:
+#: Die zuletzt gelesenen Teile. Videos springen hin und her und fragen oft nur nach ein paar Bytes
+#: -- holen laesst sich aber immer nur ein ganzer Teil.
+_ZULETZT: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+MAX_ZULETZT = 48_000_000
+
+
+def _begrenzt(vorrat: OrderedDict[tuple[str, int], bytes], hoechstens: int) -> None:
+    while sum(map(len, vorrat.values())) > hoechstens:
+        vorrat.popitem(last=False)
+
+
+def inhalt(lager: Lager | speicher.Speicher, kennung: str, datei: dict[str, Any], von: int = 0,
+           bis: int | None = None, *, frisch: bool = False,
+           merken: bool = False) -> Iterator[bytes]:
     """Der Inhalt von Byte *von* bis *bis* (einschliesslich) -- Teil fuer Teil entschluesselt.
 
     Jeder Teil muss zu der Pruefsumme passen, die beim Pruefen auf Viren entstand. Sonst koennte
@@ -414,17 +553,24 @@ def inhalt(kennung: str, datei: dict[str, Any], von: int = 0, bis: int | None = 
     ende = int(datei["groesse"]) - 1 if bis is None else bis
     if ende < von:
         return
-    lager = speicher.holen()
     nummern = range(von // TEIL, ende // TEIL + 1)
     summen = datei.get("pruef")
 
     def teil(nummer: int) -> bytes:
+        with _SPERRE:
+            daten = _ZULETZT.get((kennung, nummer)) if merken else None
+        if daten is not None:
+            return daten
         gelesen = lager.lesen(_teilpfad(kennung, nummer), frisch=frisch)
         if gelesen is None:
             raise speicher.SpeicherFehler("Ein Teil der Datei fehlt.")
-        daten = krypto.auf(gelesen[0], f"d/{kennung}/{nummer}")
+        daten = krypto.auf(gelesen.daten, f"d/{kennung}/{nummer}")
         if summen is not None and (nummer >= len(summen) or _summe(daten) != summen[nummer]):
             raise speicher.SpeicherFehler("Ein Teil der Datei ist nicht der geprüfte.")
+        if merken:
+            with _SPERRE:
+                _ZULETZT[kennung, nummer] = daten
+                _begrenzt(_ZULETZT, MAX_ZULETZT)
         return daten
 
     # Immer zwei Teile voraus: schnell, ohne die ganze Datei im Arbeitsspeicher zu halten.
@@ -444,18 +590,59 @@ def _zuschnitt(nummer: int, kommend: Any, von: int, ende: int) -> bytes:
     return daten[max(0, von - start):ende - start + 1]
 
 
-def ganz(kennung: str, datei: dict[str, Any], *, frisch: bool = False) -> bytes:
-    daten = b"".join(inhalt(kennung, datei, frisch=frisch))
-    if len(daten) != int(datei["groesse"]):
+def ganz(wer: str, kennung: str, datei: dict[str, Any], *, frisch: bool = False) -> bytes:
+    groesse = int(datei["groesse"])
+    anmelden(wer, 0, -(-groesse // TEIL), groesse)
+    daten = b"".join(inhalt(Lager(wer), kennung, datei, frisch=frisch))
+    if len(daten) != groesse:
         raise speicher.SpeicherFehler("Die Datei ist unvollständig.")
     return daten
 
 
-def vorschau(kennung: str, datei: dict[str, Any]) -> bytes | None:
+def liefern(wer: str, kennung: str, datei: dict[str, Any], von: int, bis: int, *,
+            stueckweise: bool = False) -> Iterator[bytes]:
+    """Der Inhalt fuer ein Geraet. Reicht die freie Menge nicht, kommt die Absage gleich hier --
+    und nicht erst mitten in der Datei."""
+    ende = bis // TEIL + 1
+    #: Angemeldet, aber noch nicht geliefert: Teil -> (Lesezugriffe, Bytes).
+    offen: dict[int, tuple[int, int]] = {}
+
+    def kosten(n: int) -> tuple[int, int]:
+        """Aus dem Speicher kommt immer der ganze Teil, zum Geraet nur das Gewuenschte."""
+        hin = min(bis, n * TEIL + TEIL - 1) - max(von, n * TEIL) + 1
+        if stueckweise and (kennung, n) in _ZULETZT:
+            return 0, hin
+        return 1, hin + min(TEIL, int(datei["groesse"]) - n * TEIL)
+
+    def melden(nummern: range) -> int:
+        neu = {n: kosten(n) for n in nummern}
+        anmelden(wer, 0, sum(k[0] for k in neu.values()), sum(k[1] for k in neu.values()))
+        offen.update(neu)
+        return nummern.stop
+
+    def stuecke(gemeldet: int) -> Iterator[bytes]:
+        nummer = von // TEIL
+        try:
+            for stueck in inhalt(Lager(wer), kennung, datei, von, bis, merken=stueckweise):
+                del offen[nummer]
+                nummer += 1
+                # ``inhalt`` holt immer zwei Teile voraus. Auch die muessen vorher angemeldet sein.
+                if gemeldet < min(ende, nummer + VORAUS[0]):
+                    gemeldet = melden(range(gemeldet, min(ende, gemeldet + VORAUS[1])))
+                yield stueck
+        finally:  # Hat das Geraet abgebrochen, ist alles nach diesen zwei Teilen wieder frei.
+            rest = [k for n, k in offen.items() if n > nummer + 1]
+            haushalt.zaehlen(wer, lesen=-sum(k[0] for k in rest), daten=-sum(k[1] for k in rest))
+    erste = von // TEIL
+    return stuecke(melden(range(erste, min(ende, erste + VORAUS[0]) if stueckweise else ende)))
+
+
+def vorschau(wer: str, kennung: str, datei: dict[str, Any]) -> bytes | None:
     if not datei.get("vorschau"):
         return None
-    gelesen = speicher.holen().lesen(_vorschaupfad(kennung), frisch=False)
-    return krypto.auf(gelesen[0], f"v/{kennung}") if gelesen else None
+    anmelden(wer, 0, 1, 2 * int(datei["vorschau"]))
+    gelesen = Lager(wer).lesen(_vorschaupfad(kennung), frisch=False)
+    return krypto.auf(gelesen.daten, f"v/{kennung}") if gelesen else None
 
 
 # -- Hochladen ------------------------------------------------------------------------------------
@@ -464,6 +651,29 @@ def vorschau(kennung: str, datei: dict[str, Any]) -> bytes | None:
 _OFFEN: dict[str, dict[str, tuple[int, float]]] = {}
 #: Was gerade fertig wurde, nimmt keine Teile mehr an.
 _ABGESCHLOSSEN: OrderedDict[str, None] = OrderedDict()
+#: Teile, die dieser Server selbst angenommen hat. So muss er sie zum Pruefen nicht noch einmal
+#: aus dem Speicher holen (schneller, und die Datenmenge ist begrenzt).
+_TEILE: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+MAX_TEILE = 160_000_000
+
+
+def _teil_merken(kennung: str, nummer: int, daten: bytes) -> None:
+    with _SPERRE:
+        _TEILE[kennung, nummer] = daten
+        _begrenzt(_TEILE, MAX_TEILE)
+
+
+def _teile_nehmen(kennung: str, anzahl: int) -> bytes:
+    """Die ganze Datei, wenn alle Teile noch da sind. Danach ist der Platz wieder frei."""
+    with _SPERRE:
+        teile = [_TEILE.pop((kennung, n), None) for n in range(anzahl)]
+    return b"" if None in teile else b"".join(t for t in teile if t)
+
+
+def _kosten(groesse: int) -> Verbrauch:
+    """Was ein Upload hoechstens verbraucht: annehmen, fuer Ai-guard holen, zu ClamAV schicken."""
+    teile = -(-groesse // TEIL)
+    return [teile + 3, 2 * teile + 2, 4 * groesse]
 
 
 def _offen_dazu(wer: str, kennung: str, groesse: int) -> int:
@@ -505,9 +715,10 @@ def hochladen_start(wer: str, name: Any, groesse: Any, ordner: Any) -> dict[str,
         _platz_pruefen(stand, groesse)
         platz = belegt(stand) + _offen_dazu(wer, kennung, groesse)
         zaehler = _zaehler(stand)
-        schreiben = zaehler["benutzt"] + teile + 3
-        if not _reicht(zaehler, platz, schreiben):
-            haushalt.reservieren(wer, platz, schreiben)
+        bedarf = [sum(n) for n in zip(zaehler["v"], haushalt.offen(wer), _kosten(groesse),
+                                      strict=True)]
+        if not _reicht(zaehler, platz, bedarf):
+            haushalt.reservieren(wer, platz, bedarf)
         return ziel
     try:
         ziel = nachsehen(wer, tun)
@@ -554,9 +765,12 @@ def hochladen_teil(marke: str, nummer: int, daten: bytes) -> None:
         raise Fehler("Dieser Teil passt nicht zur Datei. Fang noch einmal an.")
     if angaben["id"] in _ABGESCHLOSSEN:
         raise Fehler("Diese Datei ist schon fertig.", 409)
-    _SCHREIBEN.zugriff(str(angaben["k"]))
+    wer = str(angaben["k"])
+    _SCHREIBEN.zugriff(wer)
+    anmelden(wer, 1, 0, len(daten))
     speicher.holen().schreiben(_teilpfad(angaben["id"], nummer),
                                krypto.zu(daten, f"d/{angaben['id']}/{nummer}"))
+    _teil_merken(angaben["id"], nummer, daten)
 
 
 def hochladen_abbruch(wer: str, marke: str) -> None:
@@ -564,6 +778,7 @@ def hochladen_abbruch(wer: str, marke: str) -> None:
     _offen_weg(wer, angaben["id"])
     if angaben["id"] not in laden(wer)[0]["dateien"]:
         teile = -(-int(angaben["g"]) // TEIL)
+        _teile_nehmen(angaben["id"], teile)
         speicher.holen().loeschen([_teilpfad(angaben["id"], n) for n in range(teile)])
 
 
@@ -589,9 +804,12 @@ def hochladen_fertig(wer: str, marke: str, bild: Any = None) -> dict[str, Any]:
     if kennung in laden(wer)[0]["dateien"]:  # Die Antwort ging verloren, das Geraet fragt nach.
         return {"id": kennung, "geloescht": []}
     datei: dict[str, Any] = {"name": name, "groesse": groesse, "teile": -(-groesse // TEIL)}
-    daten = ganz(kennung, datei, frisch=True)
+    daten = _teile_nehmen(kennung, datei["teile"])
+    if len(daten) != groesse:
+        daten = ganz(wer, kennung, datei, frisch=True)
     datei["pruef"] = pruefsummen(daten)
     fund = aiguard.pruefen(name, daten, roher_name_verdaechtig=bool(angaben.get("roh")))
+    haushalt.zaehlen(wer, 0, *clamav.kosten(groesse))  # Zugesichert ist es seit dem Start.
     aiguard.mit_clamav(fund, kennung, datei, daten)
     if fund.stufe == aiguard.GEFAHR:
         _offen_weg(wer, kennung, fertig=True)
@@ -599,6 +817,7 @@ def hochladen_fertig(wer: str, marke: str, bild: Any = None) -> dict[str, Any]:
         raise Fehler("Ai-guard hat die Datei gelöscht: " + " ".join(fund.gruende), 422)
     kleines = _bild_lesen(bild)
     if kleines:
+        haushalt.zaehlen(wer, schreiben=1)
         speicher.holen().schreiben(_vorschaupfad(kennung), krypto.zu(kleines, f"v/{kennung}"))
     jetzt = int(time.time())
     datei.update({"mime": mime_von(name, daten[:4096]), "art": art_von(name), "ordner": "",
@@ -615,7 +834,7 @@ def hochladen_fertig(wer: str, marke: str, bild: Any = None) -> dict[str, Any]:
         stand["dateien"][kennung] = datei
         return _aufraeumen(stand, jetzt, behalten=kennung)
     try:
-        weg = aendern(wer, tun, kosten=datei["teile"] + bool(kleines))
+        weg = aendern(wer, tun)
     except Fehler:
         _offen_weg(wer, kennung)
         speicher.holen().loeschen(_pfade(kennung, datei))
@@ -628,7 +847,8 @@ def hochladen_fertig(wer: str, marke: str, bild: Any = None) -> dict[str, Any]:
 def nachpruefen(wer: str, kennung: str) -> dict[str, Any]:
     """Prueft eine Datei noch einmal -- etwa, weil ClamAV beim Hochladen nicht erreichbar war."""
     datei = datei_holen(wer, kennung)
-    daten = ganz(kennung, datei)
+    anmelden(wer, 0, *clamav.kosten(int(datei["groesse"])))
+    daten = ganz(wer, kennung, datei)
     fund = aiguard.pruefen(datei["name"], daten)
     datei["pruef"] = pruefsummen(daten)
     aiguard.mit_clamav(fund, kennung, datei, daten)
@@ -700,43 +920,59 @@ def aufraeumen_taeglich() -> dict[str, int]:
     """Einmal am Tag (Vercel Cron): Fristen, 80-%-Grenze, offene Pruefungen und Reste.
 
     Reste sind Teile abgebrochener Uploads und geloeschter Konten. Laesst sich auch nur *ein*
-    Verzeichnis nicht lesen, bricht alles ab -- sonst gaelten dessen Dateien als Reste.
+    Verzeichnis nicht lesen, bleiben sie liegen -- sonst gaelten dessen Dateien als Reste.
     """
     jetzt = int(time.time())
     # Erst auflisten, dann die Verzeichnisse lesen: So gilt eine Datei, die gerade erst fertig
     # wurde, nie als Rest. Dazu kommt ein Tag Abstand -- eine Marke gilt sechs Stunden.
     vorhanden = speicher.holen().auflisten(wurzel())
     register, fassung = haushalt.laden()
+    zahl = {"geloescht": 0, "geprueft": 0, "reste": 0}
     if fassung is None:
-        return {"geloescht": 0, "geprueft": 0, "reste": 0}
-    geloescht = geprueft = 0
+        return zahl
     bekannt: set[str] = set()
-    ruhig: dict[str, int] = {}
+    platz: dict[str, int] = {}
+    verbrauch: dict[str, tuple[int, Verbrauch]] = {}
+    alle_lesbar = True
     for wer in register["konten"]:
-        stand, _ = laden(wer)
-        vorher = geloescht + geprueft
-        if _aufraeumen(stand, jetzt):  # nur schreiben, wenn es wirklich etwas zu tun gibt
-            weg = aendern(wer, lambda s: _aufraeumen(s, jetzt), frei=True)
-            _weg(weg)
-            geloescht += len(weg)
-        for kennung, datei in list(stand["dateien"].items()):
-            if geprueft < 10 and datei["schutz"].get("clamav") == "offen" and clamav.an():
-                geprueft += 1
-                try:
-                    nachpruefen(wer, kennung)
-                except Fehler as exc:
-                    geloescht += exc.status == 422
-        if geloescht + geprueft > vorher:
-            stand, _ = laden(wer)
+        try:
+            stand = _konto_aufraeumen(wer, jetzt, zahl)
+        except (Fehler, speicher.SpeicherFehler, krypto.KryptoFehler) as exc:
+            print(f"[Drive] Aufraeumen: {type(exc).__name__} bei einem Konto", file=sys.stderr,
+                  flush=True)
+            alle_lesbar = False
+            continue
         bekannt |= set(stand["dateien"])
-        if stand.get("zaehler", {}).get("tag") != haushalt.heute():
-            ruhig[wer] = belegt(stand)
-    haushalt.abgleichen(ruhig)
-    reste = [pfad for pfad, zeit in vorhanden if zeit < jetzt - TAG
+        zaehler = stand.get("zaehler") or {"tag": 0, "a": 0, "v": [0, 0, 0]}
+        ruht = haushalt.heute() - zaehler["tag"]
+        if ruht > 0:
+            platz[wer] = belegt(stand)
+        if ruht >= RUHIG:
+            verbrauch[wer] = (zaehler["a"], zaehler["v"])
+    haushalt.abgleichen(platz, verbrauch)
+    reste = [pfad for pfad, zeit in vorhanden if alle_lesbar and zeit < jetzt - TAG
              and _ist_rest(pfad.removeprefix(wurzel()), register, bekannt)]
     if reste:
         speicher.holen().loeschen(reste)
-    return {"geloescht": geloescht, "geprueft": geprueft, "reste": len(reste)}
+    zahl["reste"] = len(reste)
+    return zahl
+
+
+def _konto_aufraeumen(wer: str, jetzt: int, zahl: dict[str, int]) -> Stand:
+    stand = _holen(wer, frisch=False)[0]
+    vorher = sum(zahl.values())
+    if _aufraeumen(stand, jetzt):  # nur schreiben, wenn es wirklich etwas zu tun gibt
+        weg = aendern(wer, lambda s: _aufraeumen(s, jetzt), frei=True)
+        _weg(weg)
+        zahl["geloescht"] += len(weg)
+    for kennung, datei in list(stand["dateien"].items()):
+        if zahl["geprueft"] < 10 and datei["schutz"].get("clamav") == "offen" and clamav.an():
+            zahl["geprueft"] += 1
+            try:
+                nachpruefen(wer, kennung)
+            except Fehler as exc:
+                zahl["geloescht"] += exc.status == 422
+    return _holen(wer)[0] if sum(zahl.values()) > vorher else stand
 
 
 def _ist_rest(pfad: str, register: dict[str, Any], bekannt: set[str]) -> bool:
@@ -751,9 +987,11 @@ def _ist_rest(pfad: str, register: dict[str, Any], bekannt: set[str]) -> bool:
 def konto_loeschen(wer: str) -> None:
     """Loescht ein Konto mit allen Dateien und Links."""
     stand, _ = laden(wer)
+    verbrauch = [max(0, a + b) for a, b in zip(_zaehler(stand)["v"], haushalt.offen(wer),
+                                               strict=True)]
     # Zuerst der Eintrag: Bleibt danach etwas liegen, raeumt es die Nacht weg.
-    haushalt.austragen(wer)
-    _merken(wer, b"", "")
+    haushalt.austragen(wer, verbrauch)
+    _vergessen(wer)
     speicher.holen().loeschen([wurzel() + _pfad(wer),
                                *(p for i, d in stand["dateien"].items() for p in _pfade(i, d))])
 
@@ -792,7 +1030,7 @@ def ansicht(stand: Stand) -> dict[str, Any]:
                 "fav": bool(d.get("fav")), "vorschau": bool(d.get("vorschau")),
                 "ende": ablauf(d, tage), "schutz": schutz_von(d), "teilbar": teilbar(d)}
                for i, d in stand["dateien"].items()]
-    return {"dateien": dateien,
+    return {"nr": nummer(stand), "dateien": dateien,
             "ordner": [{"id": i, "name": o["name"], "in": o["in"]}
                        for i, o in stand["ordner"].items()],
             "speicher": {"belegt": belegt(stand), "grenze": grenze(), "schwelle": SCHWELLE},
