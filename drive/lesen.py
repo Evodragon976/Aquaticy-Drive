@@ -7,7 +7,6 @@ defusedxml (keine Entitaeten, keine DTD).
 
 from __future__ import annotations
 
-import codecs
 import csv
 import io
 import json
@@ -20,13 +19,18 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
+from email.message import EmailMessage
+from email.parser import BytesParser
+from email.policy import EmailPolicy
 from html.parser import HTMLParser
-from typing import Any, Literal
+from itertools import islice
+from typing import Any, Literal, cast
 from urllib.parse import unquote
 
 from defusedxml import DefusedXmlException
 from defusedxml.ElementTree import ParseError, fromstring
 
+from drive import zeichensatz
 from drive.arten import art_von, endung, erkannt
 
 MAX_ZEICHEN = 600_000
@@ -520,7 +524,7 @@ def _epub(archiv: zipfile.ZipFile, namen: list[str]) -> Dokument:
     dok = Dokument("E-Book")
     zeichen = 0
     for name in _kapitel(archiv, namen)[:MAX_SEITEN]:
-        titel, text = _html_text(_dekodieren(_eintrag(archiv, name)))
+        titel, text = _html_text(zeichensatz.lesen(_eintrag(archiv, name)))
         if text.strip():
             dok.abschnitte.append((titel or f"Kapitel {len(dok.abschnitte) + 1}", text))
             zeichen += len(text)
@@ -532,18 +536,6 @@ def _epub(archiv: zipfile.ZipFile, namen: list[str]) -> Dokument:
 
 
 # -- Text -----------------------------------------------------------------------------------------
-
-def _dekodieren(daten: bytes) -> str:
-    if daten[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return daten.decode("utf-16", "replace")
-    text = daten.decode("utf-8-sig", "replace")
-    kaputt = text.count("\ufffd")
-    # Ein paar kaputte Stellen machen aus UTF-8 noch kein altes Windows-Alphabet. Sonst stuende
-    # wegen eines einzigen Bytes ueberall "Ã¼" statt "ü".
-    if kaputt and 2 * kaputt >= len(re.findall(r"[^\x00-\x7f\ufffd]", text)):
-        return daten.decode("cp1252", "replace")
-    return text
-
 
 class _Html(HTMLParser):
     _AUS = frozenset({"script", "style", "noscript", "template", "svg", "head", "nav", "footer"})
@@ -628,7 +620,7 @@ def _rtf(daten: bytes) -> str:
         elif wort == "uc":
             ersatz[-1] = max(0, min(int(wert or 1), 10))
         elif wort == "ansicpg":
-            seite = _alphabet(f"cp{wert}")
+            seite = zeichensatz.alphabet(f"cp{wert}") or "cp1252"
         elif wort == "u":
             aus.append(chr(int(wert or 0) % 65536))
             weg = ersatz[-1]
@@ -648,34 +640,36 @@ def _rtf(daten: bytes) -> str:
     return "".join(aus).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
-def _alphabet(name: str) -> str:
-    try:
-        return codecs.lookup(name).name
-    except LookupError:
-        return "cp1252"
+#: So lang darf eine Kopfzeile einer Mail sein. Der Leser von Python wird mit ihrer Laenge
+#: quadratisch langsam: 200 KB "a=b; a=b; ..." hielten den Server 24 Sekunden an, 2 MB Stunden.
+MAX_KOPF = 2_000
+
+
+class _KurzeKoepfe(EmailPolicy):
+    def header_source_parse(self, sourcelines: Any) -> tuple[str, str]:
+        name, wert = super().header_source_parse(sourcelines)
+        return name[:200], wert[:MAX_KOPF]
 
 
 def _email(daten: bytes) -> Dokument:
-    from email import policy
-    from email.parser import BytesParser
-
-    nachricht = BytesParser(policy=policy.default).parsebytes(daten)
+    nachricht = cast(EmailMessage, BytesParser(policy=_KurzeKoepfe()).parsebytes(daten))
     dok = Dokument("E-Mail")
     for kopf, wie in (("from", "Von"), ("to", "An"), ("date", "Datum"), ("subject", "Betreff")):
         if nachricht.get(kopf):
             dok.fakten.append((wie, str(nachricht[kopf])[:300]))
     teil = nachricht.get_body(preferencelist=("plain", "html"))
     if teil is not None:
-        try:
-            text = str(teil.get_content())
-        except LookupError:  # ein Zeichensatz, den Python nicht kennt
-            roh = teil.get_payload(decode=True)
-            text = _dekodieren(roh if isinstance(roh, bytes) else b"")
+        roh = teil.get_payload(decode=True)
+        # Nicht get_content(): Das nimmt jeden Zeichensatz, den die Mail nennt, auch "punycode".
+        text = zeichensatz.lesen(roh if isinstance(roh, bytes) else b"",
+                                 f"text/{teil.get_content_subtype()}; "
+                                 f"charset={teil.get_content_charset() or 'utf-8'}")
         dok.abschnitte.append(("", _html_text(text)[1] if teil.get_content_subtype() == "html"
-                               else fliessen(text)))
-    anhaenge = [str(a.get_filename() or "ohne Namen") for a in nachricht.iter_attachments()]
+                               else fliessen(text.replace("\r\n", "\n"))))
+    anhaenge = [str(a.get_filename() or "ohne Namen")
+                for a in islice(nachricht.iter_attachments(), 20)]
     if anhaenge:
-        dok.fakten.append(("Anhänge", ", ".join(anhaenge[:20])))
+        dok.fakten.append(("Anhänge", ", ".join(anhaenge)))
     return dok
 
 
@@ -692,7 +686,8 @@ def _textdatei(ende: str, daten: bytes) -> Dokument:
         raise NichtLesbar("Dieses Format kenne ich nicht. Ich finde darin keinen lesbaren Text.")
     if ende == "eml":
         return _email(daten)
-    text = _dekodieren(daten[:20_000_000])
+    text = zeichensatz.lesen(daten[:20_000_000], "" if ende in ("html", "htm", "xhtml", "xml")
+                             else "text/plain")
     if ende in ("csv", "tsv"):
         try:
             trenner = ("\t" if ende == "tsv"

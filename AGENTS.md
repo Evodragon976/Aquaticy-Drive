@@ -31,6 +31,8 @@ Wer etwas in `clamav/` ändert, baut zusätzlich das Bild: `docker build -t clam
   Anfrage nur 4,5 MB durchlässt.
 - `lesen.py` holt Text aus Dokumenten. `schreiber.py` wählt Sätze aus. `assistent.py` ist
   Aquaticy Standard und Max.
+- `zeichensatz.py` macht aus fremden Bytes Text. Nie `bytes.decode` mit einem Namen aus der Datei:
+  Manche Zeichensätze halten Python an.
 
 Im Speicher: `konten` (alle Namen), `k/<konto>` (Verzeichnis eines Kontos), `d/<datei>/<teil>`,
 `v/<datei>` (Vorschau). Vorschau-Fassungen bei Vercel haben einen eigenen Bereich.

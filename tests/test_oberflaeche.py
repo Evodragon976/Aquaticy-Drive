@@ -742,6 +742,31 @@ def test_a_new_address_that_fails_too_is_the_last(
     assert g.s.locator("#blatt").is_hidden() and _abrufe() == 2
 
 
+def test_a_worn_out_photo_address_is_renewed(gast: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Statt "Dein Browser kann diese Datei nicht zeigen" -- am Browser lag es nicht."""
+    karten: list[str] = []
+    echt = links.geholt
+
+    def geholt(zweck: str, karte: str, menge: int, groesse: int) -> None:
+        karten.append(karte)
+        echt(zweck, karte, 10 ** 12 if karte == karten[0] else menge, groesse)
+    monkeypatch.setattr(links, "geholt", geholt)
+    g = gast(_link(("Foto.png", _bild()), mal=5))
+    assert _ansehen(g, "Foto.png", "img").evaluate("b => b.naturalWidth") == 512
+    assert len(set(karten)) == 2 and _abrufe() == 2
+
+
+def test_the_reason_is_told_when_a_photo_does_not_come(gast: Any,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    def geholt(*_: Any) -> None:
+        raise Fehler("Diese Adresse ist aufgebraucht.", 410)
+    monkeypatch.setattr(links, "geholt", geholt)
+    g = gast(_link(("Foto.png", _bild()), mal=5))
+    g.s.get_by_role("button", name="Ansehen").click()
+    g.s.locator("#fehler", has_text="Diese Adresse ist aufgebraucht").wait_for()
+    assert g.s.locator("#blatt").is_hidden() and _abrufe() == 2
+
+
 @pytest.mark.parametrize("wie", ["abgerissen", "leer"])
 def test_loading_gives_up_after_a_few_tries(gast: Any, wie: str) -> None:
     g = gast(_link(("Ton.wav", _ton()), mal=5))

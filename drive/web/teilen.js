@@ -2,8 +2,8 @@
 // hinter dem # der Adresse: Der Browser schickt sie nie von selbst mit, nur diese Seite fragt damit
 // nach den Dateien.
 
-import { $, abspielen, anfragen, bild, dateienText, el, groesse, knopf, kopfzeile, ladenVon,
-  loslassen, oeffnen, rufen, rund, schliessen, tageBis, torStellen, torVerbinden, zahlwort }
+import { $, abspielen, anfragen, bild, dateienText, el, gehtNoch, groesse, knopf, kopfzeile,
+  ladenVon, loslassen, oeffnen, rufen, rund, schliessen, tageBis, torStellen, torVerbinden, zahlwort }
   from "/gemeinsam.js";
 
 /** So viel von einer Textdatei zeigt die Seite. */
@@ -165,13 +165,16 @@ const mitText = (oben, text) => el("div", { class: "mitte-text" }, oben, el("p",
 const gehtNicht = (d) => mitText(bild(d.art),
   "Dein Browser kann diese Datei nicht zeigen. Lade sie herunter.");
 
+/** Holt eine neue Adresse. Beim Link zaehlt sie als Abruf. */
+const neueAdresse = async (d) => {
+  abrufe.delete(d.nr);
+  return (await abruf(d)).ansehen;
+};
+
 const mitSpieler = (feld, d, weg) => abspielen(feld, { art: d.ansehen, weg, groesse: d.groesse,
   poster: d.bild ? vorschau(d) : null,
   kaputt: (grund) => (grund ? scheitern(grund) : feld.replaceChildren(gehtNicht(d))),
-  erneuern: async () => {
-    abrufe.delete(d.nr);
-    return (await abruf(d)).ansehen;
-  } });
+  erneuern: () => neueAdresse(d) });
 
 /** Wie jede Art auf die Seite kommt. HTML und SVG gibt es hier nicht: Die zeigt Drive nie an. */
 const ARTEN = {
@@ -180,9 +183,22 @@ const ARTEN = {
   bild(feld, d, weg) {
     // "Oeffnet ..." bleibt stehen, bis das Bild da ist.
     const zeigen = (inhalt) => b.parentElement?.replaceChildren(inhalt);
-    const b = el("img", { src: weg, alt: d.name, onload: () => zeigen(b), onerror: () => {
+    let erneuern = () => neueAdresse(d);
+    const b = el("img", { src: weg, alt: d.name, onload: () => zeigen(b), onerror: async () => {
+      // Ist nur die Adresse aufgebraucht, hilft eine neue. Erst danach liegt es am Browser.
+      try {
+        const gute = await gehtNoch(weg, erneuern);
+        if (gute !== weg) {
+          erneuern = null;
+          weg = gute;
+          b.src = weg;
+          return;
+        }
+        zeigen(gehtNicht(d));
+      } catch (grund) {
+        if (b.isConnected) scheitern(grund);
+      }
       gezeigt.delete(d.nr);
-      zeigen(gehtNicht(d));
     } });
     gezeigt.set(d.nr, b);
     feld.append(b);

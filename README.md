@@ -1,4 +1,4 @@
-# Aquaticy Drive 1.0.0
+# Aquaticy Drive 1.0.1
 
 Lade Dateien auf einem Gerät hoch und hole sie auf einem anderen ab. Zum Beispiel vom Tablet aufs
 Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine App installieren.
@@ -34,8 +34,8 @@ Handy. Du brauchst nur einen Browser. Auf dem Handy lässt sich Drive wie eine A
 - Hinter einem Link zeigt der Browser Bilder, Videos, Musik, PDF und reinen Text. Word, Excel und
   alles andere lädt man herunter.
 - Ansehen und einmal Herunterladen zählen beim Link zusammen einmal.
-- Auf iPhone, iPad und in Safari lädt ein Video erst ganz und spielt dann. In anderen Browsern
-  geht es sofort los, nur kleine Dateien laden auch dort zuerst.
+- Auf iPhone, iPad und in Safari lädt ein Video erst ganz. Danach kannst du es abspielen. In
+  anderen Browsern geht es sofort los, nur kleine Dateien laden auch dort zuerst.
 - Den Speicher teilen sich alle Konten. Ist er voll, löscht Drive für deine neue Datei deine eigenen
   ältesten Dateien, nie die von anderen. Das passiert erst, wenn die neue geprüft und angekommen
   ist. Dateien mit Stern bleiben.

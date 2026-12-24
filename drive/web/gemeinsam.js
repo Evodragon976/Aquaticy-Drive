@@ -152,7 +152,7 @@ async function ganzLaden(weg, ganz, signal, stand, erneuern) {
 
 /** Returns: eine Adresse, die geht. Eine neue zaehlt als Abruf. Darum gibt es sie nur, wenn die alte
     wirklich nichts mehr hergibt. */
-async function gehtNoch(weg, erneuern) {
+export async function gehtNoch(weg, erneuern) {
   try {
     await anfragen(weg, { headers: { Range: "bytes=0-0" } }, (antwort) => antwort.arrayBuffer());
     return weg;

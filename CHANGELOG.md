@@ -1,5 +1,48 @@
 # Änderungen
 
+## 1.0.1
+
+Große Fehler- und Sicherheitssuche in allen Teilen von Aquaticy: zusammen 158 Funde, 33 davon in
+Drive. Jeder Fund hat einen Test, der mit dem alten Code fehlschlägt.
+
+Sicherheit:
+
+- Ein Skript, das wie ein Bild oder eine PDF anfängt (`GIF89a=1;`), galt als sauber. Jetzt zählt
+  auch die Endung, denn danach startet Windows eine Datei.
+- Ai-guard sieht jetzt auch in tar.bz2, tar.xz, bz2 und xz hinein, in ZIP-Dateien mit einem Zeichen
+  davor und in tar-Dateien mit sehr großen Programmen. Kann es ein Archiv nicht öffnen, sagt es das.
+- Wer eine Datei ohne Endung hochlud und danach in `rechnung.js` umbenannte, umging die Prüfung.
+- Word-Dateien, die eine Vorlage aus dem Netz nachladen, und PDF mit falscher Prüfsumme rutschten
+  durch.
+- Hörte ClamAV nach 5.000 Teilen auf, meldete es trotzdem „OK“. Jetzt gilt die Datei als nicht ganz
+  geprüft.
+- Gezielt gebaute PDF, Mails und Word-Dateien konnten Drive minutenlang für alle anhalten.
+- Nach dem Abmelden sah das nächste Konto im selben Tab noch die Dateinamen des vorigen.
+
+Dateien lesen:
+
+- Word: Textfelder kamen dreifach. PowerPoint und E-Books: Folie 10 kam vor Folie 2.
+- Excel: Zahlen standen roh da (19.989999999999998 statt 19,99), und Max rechnete mit 0.125 als 125.
+- OpenOffice-Tabellen: Leere Zellen fielen weg, danach standen Werte in der falschen Spalte.
+- RTF: Umlaute kamen doppelt. Mails mit seltenem Zeichensatz gingen nicht auf, und Webseiten ohne
+  `</head>` galten als leer.
+- Ein einziges kaputtes Zeichen machte alle Umlaute einer Textdatei unlesbar. Lange Textdateien ohne
+  Leerzeilen brauchten bis zu 25 Minuten.
+- Fotos vom Handy im Hochformat hießen „quer“. Ein Text, der mit „BM“ anfängt, galt als Bild.
+- Bilder mit falscher Endung (WebP als .jpg, häufig aus dem Netz) lassen sich jetzt ansehen und
+  teilen.
+
+Hochladen, Teilen und Bedienen:
+
+- Fragte das Handy nach einem Funkloch noch einmal nach, konnte Drive die Teile der gerade fertigen
+  Datei löschen. Sie stand dann in der Liste, ließ sich aber nicht öffnen.
+- „Scan Nr. 5“ wurde beim Umbenennen zu „Brief. 5“.
+- Ein fremder Cookie auf derselben Adresse konnte dich immer wieder abmelden.
+- Lädt ein geteiltes Foto nicht, nennt die Seite den echten Grund oder holt eine neue Adresse.
+  Vorher stand dort, der Browser könne es nicht zeigen.
+- Auf dem iPhone vergrößerte sich die Seite beim Antippen von zwei Feldern.
+- Ein halbes Emoji im Namen oder ein kaputter Kopf einer Anfrage führte zu einem Fehler 500.
+
 ## 1.0.0
 
 Die erste Fassung.

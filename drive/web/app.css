@@ -93,7 +93,7 @@ input:focus { outline: 0; border-color: var(--blau); box-shadow: 0 0 0 3px var(-
 .pfad i { font-style: normal; color: var(--linie); margin: 0 6px; }
 .werkzeuge { display: flex; align-items: center; gap: 2px; }
 .werkzeuge select { margin: 0 6px 0 0; width: auto; min-height: 40px; border-color: transparent;
-  background-color: transparent; color: var(--leise); font-size: .93rem; padding: 0 26px 0 6px;
+  background-color: transparent; color: var(--leise); font-size: 1rem; padding: 0 26px 0 6px;
   background-position: right 6px center; }
 
 /* Der Pegel: Fuellstand mit Marke bei 80 % */
@@ -299,7 +299,7 @@ th { background: var(--mulde); font-weight: 620; }
   .pegel .schild { left: 7px; right: 7px; bottom: 7px; padding: 5px 10px; }
   .zeile-titel { margin: 16px 0 10px; gap: 4px; }
   .zeile-titel h1 { font-size: 1.15rem; }
-  .werkzeuge select { max-width: 96px; margin: 0; }
+  .werkzeuge select { max-width: 100px; margin: 0; padding: 0 24px 0 4px; }
   .werkzeuge .rund { width: 40px; }
   .ordner { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
   .dateien.liste { margin: 0 -16px; border-radius: 0; border-left: 0; border-right: 0; }
@@ -331,7 +331,7 @@ th { background: var(--mulde); font-weight: 620; }
 .links { display: grid; gap: 14px; }
 .link { display: grid; gap: 8px; padding: 14px; border-radius: 14px; border: 1px solid var(--linie); }
 .linkfeld { display: grid; gap: 8px; }
-.linkfeld input { margin: 0; font-size: .92rem; background-color: var(--mulde); }
+.linkfeld input { margin: 0; background-color: var(--mulde); }
 .felder { display: grid; gap: 14px; }
 .wache .knopf { margin-top: 10px; background: var(--flaeche); color: var(--tinte); }
 .umbruch { overflow-wrap: anywhere; }

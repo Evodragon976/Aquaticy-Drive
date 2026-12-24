@@ -6,6 +6,7 @@ import base64
 import bz2
 import io
 import lzma
+import re
 import struct
 import tarfile
 import threading
@@ -495,3 +496,40 @@ def test_a_zip_without_anything_wrong_stays_clean() -> None:
                         ("a.txt.bz2", bz2.compress(b"Hallo")), ("a.pdf", _packen(zlib.compress(
                             b"<</Type/Page>>")))):
         assert stufe(name, daten) == aiguard.SAUBER, name
+
+
+# -- Mail-Dateien ----------------------------------------------------------------------------------
+
+def _mail(kopf: bytes, rumpf: bytes = b"Hallo") -> bytes:
+    return b"From: a@example.org\r\n" + kopf + b"\r\n\r\n" + rumpf
+
+
+@pytest.mark.parametrize("mail", [
+    _mail(b"Content-Type: text/plain; " + b"a=b; " * 60_000),
+    _mail(b"To: " + b"a@example.org, " * 20_000),
+    _mail(b"Subject: " + b"=?utf-8?b?YWJj?= " * 20_000),
+    _mail(b"Content-Type: text/plain; charset=punycode",
+          b"a" * 300_000 + b"-" + b"b9" * 150_000),
+], ids=["typ", "empfaenger", "betreff", "punycode"])
+def test_a_hostile_mail_does_not_stop_the_server(mail: bytes) -> None:
+    """300 KB Kopfzeile brauchten fast eine Minute, und es wuchs mit dem Quadrat."""
+    beginn = time.monotonic()
+    assert lesen.oeffnen("mail.eml", mail).text
+    assert time.monotonic() - beginn < 3
+
+
+def test_an_old_web_page_names_its_alphabet_itself() -> None:
+    seite = '<html><head><meta charset="iso-8859-2"><title>Łódź</title></head><body><p>Żółw</p>'
+    assert "Żółw" in lesen.oeffnen("alt.html", seite.encode("iso8859-2")).text
+    # In einer Textdatei ist dieselbe Zeile nur ein Beispiel.
+    text = 'So geht es: <meta charset="iso-8859-1">. Schöne Grüße.'
+    assert lesen.oeffnen("notiz.txt", text.encode()).text == text
+
+
+def test_no_field_makes_the_iphone_zoom_in() -> None:
+    """Unter 16 px (1rem) vergroessert Safari beim Antippen eines Feldes die ganze Seite."""
+    stil = (Path(ablage.__file__).parent / "web" / "app.css").read_text("utf-8")
+    regeln = re.findall(r"([^{}]*\b(?:input|select|textarea)\b[^{}]*)\{([^}]*)\}", stil)
+    groessen = {wahl.strip()[-40:]: float(zahl) for wahl, inhalt in regeln
+                for zahl in re.findall(r"font-size:\s*([\d.]+)rem", inhalt)}
+    assert groessen and min(groessen.values()) >= 1, groessen

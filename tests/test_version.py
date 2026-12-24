@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-NUMMER = "1.0.0"
+NUMMER = "1.0.1"
 ORT = Path(__file__).parents[1]
 
 
