@@ -131,11 +131,11 @@ def test_word() -> None:
 
 def test_excel() -> None:
     dok = lesen.oeffnen("a.xlsx", _xlsx())
-    assert dok.tabelle[0][0] == "Ausgaben" and dok.tabelle[0][1][1] == ["Januar", "800", "61.5"]
+    assert dok.tabelle[0][0] == "Ausgaben" and dok.tabelle[0][1][1] == ["Januar", "800", "61,5"]
     alles = _alles(assistent.zusammenfassen("a.xlsx", dok, "max", 1))
     assert "Summe 2.420" in alles and "Summe 119,75" in alles
     zeilen = _alles(assistent.antworten(dok, "standard", "Was war im Februar?"))
-    assert "58.25" in zeilen and "Januar" not in zeilen
+    assert "58,25" in zeilen and "Januar" not in zeilen
 
 
 def test_powerpoint() -> None:
@@ -287,7 +287,7 @@ def test_excel_dates_read_like_dates(ab_1904: bool) -> None:
                  "E": "0.0%", "F": '#,##0.00\\ "€"', "G": "[Red]0"}, ab_1904=ab_1904)
     dok = lesen.oeffnen("a.xlsx", daten)
     (_, zeilen), = dok.tabelle
-    assert zeilen[1] == ["01.04.2026", "15.03.2026 08:30", "08:24", "26:05", "19 %", "1234.56",
+    assert zeilen[1] == ["01.04.2026", "15.03.2026 08:30", "08:24", "26:05", "19 %", "1234,56",
                          "7", "Zahlung fällig bis 15.03.2026"]
     assert zeilen[2] == ["15.03.2026", "16.03.2026 17:05:09", "23:59:58", "1:30", "12,5 %", "100",
                          "8", "zweite"]

@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 from drive import aiguard, clamav, haushalt, krypto, speicher
-from drive.arten import ansehen_als, art_von, mime_von
+from drive.arten import ansehen_als, art_von, endung, mime_von, teile
 from drive.gemeinsam import TAG, Bremse, Fehler, Stand, wurzel
 from drive.haushalt import Aufgebraucht, Lager, Verbrauch
 
@@ -364,9 +364,8 @@ def name_pruefen(name: Any, was: str = "Name") -> str:
     sauber = " ".join(_VERBOTEN.sub(" ", unicodedata.normalize("NFC", str(name or ""))).split())
     sauber = sauber.strip(". ")
     if len(sauber) > 180:
-        stamm, punkt, endung = sauber.rpartition(".")
-        sauber = (stamm[:170 - len(endung)] + punkt + endung if punkt and len(endung) <= 12
-                  else sauber[:180]).strip()
+        stamm, ende = teile(sauber)
+        sauber = (stamm[:171 - len(ende)] + ende).strip()
     if not sauber:
         raise Fehler(f"Der {was} ist leer oder enthält nur ungültige Zeichen.")
     return sauber
@@ -378,13 +377,11 @@ def _freier_name(stand: Stand, name: str, ordner: str, ausser: str = "") -> str:
                 if d["ordner"] == ordner and i != ausser}
     if name.casefold() not in vergeben:
         return name
-    stamm, punkt, endung = name.rpartition(".")
-    if not stamm:
-        stamm, punkt, endung = name, "", ""
+    stamm, ende = teile(name)
     nummer = 2
-    while f"{stamm} ({nummer}){punkt}{endung}".casefold() in vergeben:
+    while f"{stamm} ({nummer}){ende}".casefold() in vergeben:
         nummer += 1
-    return f"{stamm} ({nummer}){punkt}{endung}"
+    return f"{stamm} ({nummer}){ende}"
 
 
 def _ordner_da(stand: Stand, ordner: Any) -> str:
@@ -493,8 +490,13 @@ def umbenennen(wer: str, kennung: Any, name: Any) -> str:
             raise Fehler("Diese Datei gibt es nicht mehr.", 404)
         # Die Endung bleibt: Sonst laesst sich aus "foto.jpg" ein "foto.exe" machen, das nie
         # so geprueft wurde -- und das andere Geraet weiss nicht mehr, womit es sie oeffnet.
-        endung = "." + datei["name"].rpartition(".")[2] if "." in datei["name"] else ""
-        neu = sauber if sauber.casefold().endswith(endung.casefold()) else sauber + endung
+        ende = teile(datei["name"])[1]
+        neu = sauber if sauber.casefold().endswith(ende.casefold()) else sauber + ende
+        # Ganz ohne Endung liess sich eine Datei sonst danach "rechnung.js" nennen: geprueft als
+        # Text, beim Oeffnen ein Skript.
+        if not ende and aiguard.nie_so_geprueft(endung(neu)):
+            raise Fehler("Mit dieser Endung hat Ai-guard die Datei nicht geprüft. Lade sie mit dem "
+                         "richtigen Namen noch einmal hoch.", 409)
         datei["name"] = _freier_name(stand, neu, datei["ordner"], str(kennung))
         return str(datei["name"])
     return aendern(wer, tun)
@@ -826,13 +828,35 @@ def hochladen_teil(marke: str, nummer: int, daten: bytes) -> None:
     _teil_merken(angaben["id"], nummer, daten)
 
 
+#: Fertigmelden und Abbrechen laufen je Upload nacheinander. Nach einem Funkloch fragt das Handy
+#: noch einmal nach, waehrend die erste Pruefung noch laeuft: Der zweite Aufruf wartet dann und
+#: bekommt dieselbe Antwort, statt der fertigen Datei die Teile wegzunehmen.
+_NACHEINANDER = [threading.Lock() for _ in range(64)]
+
+
+def _nacheinander(kennung: str) -> threading.Lock:
+    return _NACHEINANDER[int(kennung[:8], 16) % len(_NACHEINANDER)]
+
+
+def _reste_weg(wer: str, kennung: str, datei: dict[str, Any]) -> None:
+    """Loescht, was von einem gescheiterten Upload uebrig ist -- nie eine Datei, die doch in der
+    Liste steht (ein anderer Server kann schneller gewesen sein). Im Zweifel raeumt die Nacht auf.
+    """
+    _teile_nehmen(kennung, int(datei["teile"]))
+    try:
+        if kennung in _holen(wer)[0]["dateien"]:
+            return
+    except (Fehler, speicher.SpeicherFehler, krypto.KryptoFehler):
+        return
+    speicher.holen().loeschen(_pfade(kennung, datei))
+
+
 def hochladen_abbruch(wer: str, marke: str) -> None:
     angaben = _marke(marke, wer)
-    _offen_weg(wer, angaben["id"])
-    if angaben["id"] not in laden(wer)[0]["dateien"]:
-        teile = -(-int(angaben["g"]) // TEIL)
-        _teile_nehmen(angaben["id"], teile)
-        speicher.holen().loeschen([_teilpfad(angaben["id"], n) for n in range(teile)])
+    kennung = str(angaben["id"])
+    with _nacheinander(kennung):
+        _offen_weg(wer, kennung)
+        _reste_weg(wer, kennung, {"teile": -(-int(angaben["g"]) // TEIL)})
 
 
 def _bild_lesen(text: Any) -> bytes:
@@ -853,6 +877,11 @@ def hochladen_fertig(wer: str, marke: str, bild: Any = None) -> dict[str, Any]:
     Gefaehrliches wird sofort geloescht und kommt nie ins Verzeichnis.
     """
     angaben = _marke(marke, wer)
+    with _nacheinander(str(angaben["id"])):
+        return _aufnehmen(wer, angaben, bild)
+
+
+def _aufnehmen(wer: str, angaben: dict[str, Any], bild: Any) -> dict[str, Any]:
     kennung, name, groesse = str(angaben["id"]), str(angaben["n"]), int(angaben["g"])
     if kennung in laden(wer)[0]["dateien"]:  # Die Antwort ging verloren, das Geraet fragt nach.
         return {"id": kennung, "geloescht": []}
@@ -891,7 +920,7 @@ def hochladen_fertig(wer: str, marke: str, bild: Any = None) -> dict[str, Any]:
         weg = aendern(wer, tun)
     except Fehler:
         _offen_weg(wer, kennung)
-        speicher.holen().loeschen(_pfade(kennung, datei))
+        _reste_weg(wer, kennung, datei)
         raise
     _offen_weg(wer, kennung, fertig=True)
     _weg(weg)

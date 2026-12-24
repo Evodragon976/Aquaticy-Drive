@@ -63,9 +63,21 @@ async function machen(tun) {
 
 // -- Anmelden -------------------------------------------------------------------------------------
 
-/** Zeigt die Anmeldung statt der Dateien. art: "anmelden" oder "neu" (Konto anlegen). */
+/** Zeigt die Anmeldung statt der Dateien. art: "anmelden" oder "neu" (Konto anlegen). Danach meldet
+    sich vielleicht jemand anderes an: Von den Dateien bleibt darum nichts stehen, auch keine Namen
+    in der Liste der Uploads. */
 function torZeigen(art) {
   daten = null;
+  for (const u of warteschlange) {
+    if (u.stand === "wartet") u.stand = "schlecht";
+    else u.abbruch.abort();
+  }
+  uploadsWeg();
+  antworten.clear();
+  gewaehlt.clear();
+  waehlt = false;
+  $("suche").value = "";
+  $("meldung").hidden = true;
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   $("app").hidden = true;
   $("tor").hidden = false;
@@ -991,8 +1003,9 @@ async function einerHoch(u) {
     await Promise.all([arbeiter(), arbeiter(), arbeiter()]);
     u.text.textContent = "Prüft auf Viren …";
     u.knopf.hidden = true;
-    const ende = await fertigMelden(marke, await kleines);
-    marke = "";
+    const letzte = marke;
+    marke = ""; // Ab hier raeumt der Server auf. Vielleicht prueft er noch, auch wenn hier alles abbricht.
+    const ende = await fertigMelden(letzte, await kleines);
     const weg = ende.geloescht.length;
     uploadEnde(u, "gut", weg ? "Fertig. Platz gemacht: " + dateienText(weg) + " gelöscht"
       : "Fertig und geprüft");
@@ -1000,7 +1013,7 @@ async function einerHoch(u) {
     const selbst = fehler.name === "AbortError";
     u.abbruch.abort();
     uploadEnde(u, "schlecht", selbst ? "Abgebrochen" : fehler.message);
-    if (marke && fehler.status !== 422) api("/api/hochladen/abbruch", { marke }).catch(() => {});
+    if (marke) api("/api/hochladen/abbruch", { marke }).catch(() => {});
   }
 }
 

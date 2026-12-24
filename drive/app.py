@@ -20,7 +20,6 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
@@ -90,11 +89,10 @@ class Anfrage:
 
     @property
     def keks(self) -> str:
-        try:
-            wert = SimpleCookie(self.kopf("cookie")).get(konto.KEKS)
-        except CookieError:
-            return ""
-        return wert.value if wert else ""
+        # Nicht mit SimpleCookie: Das hoert beim ersten fremden Cookie auf, den es nicht versteht,
+        # und man bliebe trotz richtigem Passwort abgemeldet.
+        paare = (teil.partition("=") for teil in self.kopf("cookie").split(";"))
+        return next((wert.strip() for name, _, wert in paare if name.strip() == konto.KEKS), "")
 
     def koerper(self, grenze: int) -> bytes:
         try:
@@ -108,12 +106,24 @@ class Anfrage:
 
     def json(self) -> dict[str, Any]:
         try:
-            wert = json.loads(self.koerper(MAX_JSON) or b"{}")
+            wert = _ohne_halbe(json.loads(self.koerper(MAX_JSON) or b"{}"))
         except (ValueError, RecursionError) as exc:
             raise Fehler("Die Anfrage ist unlesbar.") from exc
         if not isinstance(wert, dict):
             raise Fehler("Die Anfrage ist unlesbar.")
         return wert
+
+
+def _ohne_halbe(wert: Any) -> Any:
+    """Laesst halbe Emojis weg. Sie entstehen, wenn ein Geraet einen Namen mitten im Zeichen
+    kuerzt, und lassen sich weder speichern noch verschluesseln."""
+    if isinstance(wert, str):
+        return wert.encode("utf-8", "ignore").decode("utf-8")
+    if isinstance(wert, list):
+        return [_ohne_halbe(w) for w in wert]
+    if isinstance(wert, dict):
+        return {_ohne_halbe(k): _ohne_halbe(w) for k, w in wert.items()}
+    return wert
 
 
 class Antwort:
@@ -123,7 +133,8 @@ class Antwort:
 
 
 def _json(daten: Any, status: int = 200, *mehr: tuple[str, str]) -> Antwort:
-    roh = json.dumps(daten, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # "replace": Halbe Zeichen aus einer fremden Datei sollen nicht die ganze Antwort verhindern.
+    roh = json.dumps(daten, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
     return Antwort(status, [("Content-Type", "application/json; charset=utf-8"),
                             ("Cache-Control", "no-store"), ("Content-Length", str(len(roh))),
                             *mehr], [roh])
@@ -475,8 +486,11 @@ GESCHUETZT: dict[tuple[str, str], Callable[[Anfrage], Antwort]] = {
 
 def _herkunft_pruefen(anfrage: Anfrage) -> None:
     herkunft = anfrage.kopf("origin")
-    if anfrage.kopf("x-drive") != "1" or (
-            herkunft and urlsplit(herkunft).netloc != anfrage.kopf("host")):
+    try:
+        eigene = not herkunft or urlsplit(herkunft).netloc == anfrage.kopf("host")
+    except ValueError:  # "http://[" ist keine Adresse
+        eigene = False
+    if anfrage.kopf("x-drive") != "1" or not eigene:
         raise Fehler("Diese Anfrage kommt nicht aus der App.", 403)
 
 

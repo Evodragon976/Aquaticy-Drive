@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 ARTEN: dict[str, frozenset[str]] = {
     "bild": frozenset("jpg jpeg png gif webp avif heic heif bmp tif tiff svg ico dng raw".split()),
     "video": frozenset("mp4 mov m4v webm mkv avi 3gp mpg mpeg".split()),
@@ -25,9 +27,18 @@ ANZEIGEN: dict[str, str] = {
 TEXT = frozenset("txt md csv tsv json xml log ics yaml yml ini tex".split())
 
 
+def teile(name: str) -> tuple[str, str]:
+    """Trennt die Endung ab: "Foto.jpg" -> ("Foto", ".jpg").
+
+    Nicht jeder Punkt gehoert zu einer Endung: "Scan Nr. 5", "Version 1.2". Eine Endung ist kurz,
+    hat keinen Leerraum und mindestens einen Buchstaben.
+    """
+    treffer = re.fullmatch(r"(.+)(\.(?=[^.]*[A-Za-z])[A-Za-z0-9_-]{1,20})", name, re.DOTALL)
+    return (treffer[1], treffer[2]) if treffer else (name, "")
+
+
 def endung(name: str) -> str:
-    stamm, punkt, ende = name.rpartition(".")
-    return ende.lower() if punkt and stamm and len(ende) <= 12 else ""
+    return teile(name)[1][1:].lower()
 
 
 def art_von(name: str) -> str:
@@ -46,6 +57,9 @@ def erkannt(kopf: bytes) -> str:
     if kopf[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
                     b"\xfe\xed\xfa\xce"):
         return "mac"
+    if kopf[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and (
+            0 < int.from_bytes(kopf[4:8], "big") < 30):
+        return "mac"  # fuer mehrere Prozessoren. Java-Klassen beginnen genauso, dort steht mehr.
     if kopf[:8] == b"\x4c\x00\x00\x00\x01\x14\x02\x00":
         return "lnk"
     if kopf[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
@@ -76,7 +90,9 @@ def erkannt(kopf: bytes) -> str:
         return "flac"
     if kopf[:3] == b"ID3" or (len(kopf) > 1 and kopf[0] == 0xFF and kopf[1] & 0xE6 == 0xE2):
         return "mp3"
-    if kopf[:2] == b"BM":
+    # Auch "BMW zur Werkstatt" beginnt mit "BM": Erst die Groesse des Bildkopfs entscheidet.
+    if kopf[:2] == b"BM" and (
+            int.from_bytes(kopf[14:18], "little") in (12, 40, 52, 56, 64, 108, 124)):
         return "bmp"
     if kopf[:4] == b"Rar!":
         return "rar"
@@ -84,15 +100,30 @@ def erkannt(kopf: bytes) -> str:
         return "7z"
     if kopf[:2] == b"\x1f\x8b":
         return "gz"
+    if kopf[:3] == b"BZh" and kopf[4:10] == b"1AY&SY":
+        return "bz2"
+    if kopf[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    if kopf[257:262] == b"ustar":
+        return "tar"
+    if kopf[:4] == b"\x28\xb5\x2f\xfd":
+        return "zst"
+    if kopf[:8] == b"MSCF\x00\x00\x00\x00":
+        return "cab"
+    if kopf[7:14] == b"**ACE**":
+        return "ace"
     if kopf[:16] == b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d\xae\xb1\x53\x78\xd0\x29\x96\xd3":
         return "onenote"
     return ""
 
 
+#: Bilder heissen oft falsch: Viele ".jpg" aus dem Netz sind WebP oder PNG. Das ist harmlos -- der
+#: Browser bekommt den Typ, der zum Inhalt passt.
+BILDER = frozenset({"jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "heic", "heif"})
+
 #: Endungen, die zu einem erkannten Inhalt passen (nur wo die Oberflaeche anzeigt).
 _PASST = {
-    "jpg": {"jpg"}, "jpeg": {"jpg"}, "png": {"png"}, "gif": {"gif"}, "webp": {"webp"},
-    "avif": {"avif"}, "bmp": {"bmp"}, "pdf": {"pdf"}, "mp4": {"mp4"}, "m4v": {"mp4"},
+    "pdf": {"pdf"}, "mp4": {"mp4"}, "m4v": {"mp4"},
     "mov": {"mp4"}, "webm": {"webm"}, "mp3": {"mp3"}, "m4a": {"mp4"}, "aac": {"mp3", ""},
     "wav": {"wav"}, "ogg": {"ogg"}, "oga": {"ogg"}, "opus": {"ogg"}, "flac": {"flac"},
 }
@@ -100,8 +131,10 @@ _PASST = {
 
 def mime_von(name: str, kopf: bytes) -> str:
     """Der Typ zum Anzeigen -- nur wenn Endung *und* Inhalt passen, sonst nur Herunterladen."""
-    ende = endung(name)
-    if ende in ANZEIGEN and erkannt(kopf) in _PASST[ende]:
+    ende, inhalt = endung(name), erkannt(kopf)
+    if ende in BILDER and inhalt in BILDER:
+        return ANZEIGEN.get(inhalt, "application/octet-stream")
+    if ende in _PASST and inhalt in _PASST[ende]:
         return ANZEIGEN[ende]
     return "application/octet-stream"
 

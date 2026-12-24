@@ -84,7 +84,7 @@ def zusammenfassen(name: str, dok: Dokument, modell: str, groesse: int) -> dict[
     """Worum geht es in der Datei?"""
     genau = modell == "max"
     text = dok.text
-    fliess = "\n".join(t for _, t in dok.abschnitte) if not dok.tabelle else ""
+    fliess = "" if dok.tabelle else _alles(dok)
     anzahl = len(re.findall(r"\w+", text))
     bloecke: list[Block] = []
     was = sorte(text) if not dok.tabelle else ""
@@ -112,9 +112,25 @@ def zusammenfassen(name: str, dok: Dokument, modell: str, groesse: int) -> dict[
     if not any(k == "Größe" for k, _ in fakten):
         fakten.append(("Größe", groesse_text(groesse)))
     bloecke.append({"art": "fakten", "titel": "Auf einen Blick", "fakten": fakten})
-    if dok.hinweis:
-        bloecke.append({"art": "hinweis", "text": dok.hinweis})
+    hinweis = dok.hinweis or _nur_anfang(dok)
+    if hinweis:
+        bloecke.append({"art": "hinweis", "text": hinweis})
     return {"modell": "max" if genau else "standard", "bloecke": bloecke}
+
+
+#: So viel liest Aquaticy hoechstens: rund 1.500 Seiten. Bei einem Protokoll mit 20 MB rechnete es
+#: sonst minutenlang, und alle anderen warteten mit.
+MAX_GELESEN = 3_000_000
+
+
+def _alles(dok: Dokument) -> str:
+    return "\n".join(t for _, t in dok.abschnitte)[:MAX_GELESEN]
+
+
+def _nur_anfang(dok: Dokument) -> str:
+    zeichen = 0 if dok.tabelle else sum(len(t) for _, t in dok.abschnitte)
+    return ("Die Datei ist sehr lang. Gelesen habe ich nur den Anfang, rund 1.500 Seiten."
+            if zeichen > MAX_GELESEN else "")
 
 
 def _artikel(was: str) -> str:
@@ -234,7 +250,7 @@ def _tabellen(dok: Dokument, genau: bool) -> list[Block]:
 def antworten(dok: Dokument, modell: str, frage: str) -> dict[str, Any]:
     """Eine Frage zur Datei. Steht nichts dazu drin, sagt Aquaticy das."""
     genau = modell == "max"
-    text = "\n".join(t for _, t in dok.abschnitte)
+    text = "" if dok.tabelle else _alles(dok)
     bloecke: list[Block] = []
     if dok.tabelle:
         worte = [w for w in re.findall(r"\w{3,}", frage.lower())
@@ -259,4 +275,6 @@ def antworten(dok: Dokument, modell: str, frage: str) -> dict[str, Any]:
         bloecke.append({"art": "satz", "text": "Dazu finde ich in der Datei nichts. Frag mit "
                                                "anderen Wörtern, am besten mit einem Wort, das in "
                                                "der Datei steht."})
+        if _nur_anfang(dok):
+            bloecke.append({"art": "hinweis", "text": _nur_anfang(dok)})
     return {"modell": "max" if genau else "standard", "bloecke": bloecke}

@@ -7,16 +7,22 @@ defusedxml (keine Entitaeten, keine DTD).
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import json
+import math
+import posixpath
 import re
 import time
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import unquote
 
 from defusedxml import DefusedXmlException
 from defusedxml.ElementTree import ParseError, fromstring
@@ -49,36 +55,45 @@ class Dokument:
         return "\n\n".join(t for _, t in self.abschnitte if t)[:MAX_ZEICHEN]
 
 
-_NS = re.compile(r"^\{[^}]*\}")
-
-
 def _tag(element: Any) -> str:
-    return _NS.sub("", str(element.tag))
+    return str(element.tag).rpartition("}")[2]
+
+
+def _angabe(element: Any, name: str) -> str:
+    """Eine Angabe am Element, egal mit welchem Namensraum."""
+    return next((str(w) for k, w in element.attrib.items() if k.rpartition("}")[2] == name), "")
 
 
 def fliessen(text: str) -> str:
     """Fuegt Zeilen zusammen, die nur wegen des Seitenrands umbrechen (PDF, Mails)."""
     absaetze: list[str] = []
-    offen = ""
+    # Der offene Absatz in Stuecken, dazu seine Laenge. Eine Textdatei ohne Leerzeilen ist ein
+    # einziger Absatz: Ihn je Zeile ganz anzusehen, dauerte bei 5 MB rund 25 Minuten.
+    offen: list[str] = []
+    laenge = 0
     for roh in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         zeile = " ".join(roh.split())
+        ende = offen[-1][-2:] if offen else ""
         if not zeile:
             if offen:
-                absaetze.append(offen)
-            offen = ""
-        elif not offen:
-            offen = zeile
-        elif re.search(r"[a-zäöüß]-$", offen) and re.match(r"[a-zäöüß]", zeile):
-            offen = offen[:-1] + zeile
-        elif (re.match(r"(?:[-–•*▪]|\d{1,2}[.)]|[a-z]\))\s", zeile)
-              or (len(offen) < 60 and not re.search(r"[,;a-zäöüß]$", offen))
-              or (len(offen) < 50 and re.match(r"[A-ZÄÖÜ0-9]", zeile) and ". " not in offen)):
-            absaetze.append(offen)
-            offen = zeile
+                absaetze.append("".join(offen))
+            offen, laenge = [], 0
+            continue
+        if offen and re.fullmatch(r"[a-zäöüß]-", ende) and re.match(r"[a-zäöüß]", zeile):
+            offen[-1] = offen[-1][:-1]
+            offen.append(zeile)
+            laenge -= 1
+        elif offen and (re.match(r"(?:[-–•*▪]|\d{1,2}[.)]|[a-z]\))\s", zeile)
+                        or (laenge < 60 and not re.search(r"[,;a-zäöüß]$", ende))
+                        or (laenge < 50 and re.match(r"[A-ZÄÖÜ0-9]", zeile)
+                            and ". " not in "".join(offen))):
+            absaetze.append("".join(offen))
+            offen, laenge = [zeile], 0
         else:
-            offen += " " + zeile
+            offen.append(" " + zeile if offen else zeile)
+        laenge += len(offen[-1])
     if offen:
-        absaetze.append(offen)
+        absaetze.append("".join(offen))
     return "\n".join(absaetze)
 
 
@@ -99,15 +114,19 @@ def oeffnen(name: str, daten: bytes) -> Dokument:
                               "es lesen.")
         elif typ in ("windows", "linux", "mac", "lnk"):
             raise NichtLesbar("Das ist ein Programm. Darin gibt es keinen Text zu lesen.")
-        elif typ in ("rar", "7z"):
-            raise NichtLesbar(f"In {typ.upper()}-Archive kann ich nicht hineinsehen.")
+        elif typ in ("rar", "7z", "gz", "bz2", "xz", "tar", "zst", "cab", "ace"):
+            raise NichtLesbar("In so ein Archiv kann ich nicht hineinsehen. Pack es aus und lade "
+                              "die Dateien einzeln hoch.")
         elif art_von(name) in ("video", "audio") or typ:
             raise NichtLesbar("Hören und sehen kann ich nicht. Ich lese nur Text – in Videos, "
                               "Musik und Sprachnachrichten steht keiner.")
         else:
             dok = _textdatei(ende, daten)
-    except (zipfile.BadZipFile, ParseError, DefusedXmlException, KeyError, EOFError,
-            NotImplementedError, RuntimeError, OSError) as exc:
+    except NichtLesbar:
+        raise
+    # Fremde Dateien enthalten jeden denkbaren Unsinn. Das soll nie wie ein Fehler von Drive wirken.
+    except (zipfile.BadZipFile, ParseError, DefusedXmlException, LookupError, EOFError, ValueError,
+            TypeError, AttributeError, AssertionError, RuntimeError, OSError) as exc:
         raise NichtLesbar("Die Datei ist beschädigt oder hat ein Passwort. Ich kann sie nicht "
                           "öffnen.") from exc
     if not dok.text.strip() and not dok.fakten and not dok.tabelle:
@@ -196,36 +215,54 @@ def _zip(ende: str, daten: bytes) -> Dokument:
                      ("Entpackt", groesse_text(sum(i.file_size for i in dateien)))])
 
 
-def _absaetze(wurzel: Any, absatz: str, text: str) -> list[str]:
-    ergebnis = []
-    for element in wurzel.iter():
-        if _tag(element) != absatz:
+#: Dasselbe noch einmal fuer alte Programme, und Geloeschtes, das Word oder Writer nur gemerkt hat.
+_DOPPELT = frozenset({"Fallback", "tracked-changes"})
+#: Zeichen, die als eigenes Element im Text stehen.
+_ZEICHEN = {"tab": " ", "br": " ", "cr": " ", "s": " ", "line-break": " ", "noBreakHyphen": "-"}
+
+
+def _absaetze(wurzel: Any, *, gemischt: bool = False) -> list[tuple[str, str, str]]:
+    """Alle Absaetze der Reihe nach: (Element, Vorlage, Text).
+
+    Ein Textfeld oder eine Fussnote steckt *in* einem anderen Absatz und zaehlt darum fuer sich --
+    sonst stuende der Text mehrfach da. *gemischt*: Bei OpenOffice steht der Text direkt in den
+    Elementen und dahinter, bei Word und PowerPoint nur in ``t``. Ein Durchgang ohne Rekursion:
+    Auch tausende ineinander gesteckte Absaetze halten Drive nicht auf.
+    """
+    fertig: list[tuple[str, list[str], list[str]]] = []
+    offen: list[tuple[str, list[str], list[str]]] = []
+    stapel: list[tuple[Any, Iterator[Any]]] = [(None, iter((wurzel,)))]
+    while stapel:
+        eltern, kinder = stapel[-1]
+        element = next(kinder, None)
+        if element is None:
+            stapel.pop()
+            if eltern is not None and _tag(eltern) in ("p", "h"):
+                offen.pop()
+        elif (tag := _tag(element)) not in _DOPPELT:
+            if tag in ("p", "h"):
+                offen.append((tag, [], []))
+                fertig.append(offen[-1])
+            if offen:
+                if tag == "pStyle":
+                    offen[-1][1].append(_angabe(element, "val"))
+                offen[-1][2].append(_ZEICHEN.get(tag, ""))
+                if element.text and (gemischt or tag == "t"):
+                    offen[-1][2].append(element.text)
+            stapel.append((element, iter(element)))
             continue
-        stuecke = []
-        for teil in element.iter():
-            if _tag(teil) == text:
-                stuecke.append(teil.text or "")
-            elif _tag(teil) in ("tab", "br"):
-                stuecke.append(" ")
-        zeile = " ".join("".join(stuecke).split())
-        if zeile:
-            ergebnis.append(zeile)
-    return ergebnis
+        else:
+            eltern = element
+        if gemischt and offen and eltern is not None and eltern.tail:
+            offen[-1][2].append(eltern.tail)
+    return [(tag, "".join(stil[:1]), zeile) for tag, stil, stuecke in fertig
+            if (zeile := " ".join("".join(stuecke).split()))]
 
 
 def _docx(archiv: zipfile.ZipFile) -> Dokument:
     wurzel = fromstring(_eintrag(archiv, "word/document.xml"), forbid_dtd=True)
     abschnitte: list[tuple[str, list[str]]] = [("", [])]
-    for absatz in wurzel.iter():
-        if _tag(absatz) != "p":
-            continue
-        zeile = " ".join("".join(
-            (t.text or "") if _tag(t) == "t" else " " if _tag(t) in ("tab", "br") else ""
-            for t in absatz.iter()).split())
-        if not zeile:
-            continue
-        stil = next((str(v) for t in absatz.iter() if _tag(t) == "pStyle"
-                     for v in t.attrib.values()), "")
+    for _, stil, zeile in _absaetze(wurzel):
         if re.match(r"(?i)(?:heading|berschrift|überschrift|title|titel)", stil):
             abschnitte.append((zeile[:200], []))
         else:
@@ -234,19 +271,42 @@ def _docx(archiv: zipfile.ZipFile) -> Dokument:
     return Dokument("Word-Dokument", fertig)
 
 
+def _bezuege(archiv: zipfile.ZipFile, name: str) -> dict[str, str]:
+    """Kennung -> Pfad im Archiv, aus einer ``.rels``-Datei."""
+    ort = posixpath.dirname(posixpath.dirname(name))
+    return {str(r.get("Id")): posixpath.normpath(posixpath.join(
+                "/" + ort, str(r.get("Target") or ""))).lstrip("/")
+            for r in fromstring(_eintrag(archiv, name), forbid_dtd=True)}
+
+
+def _folien(archiv: zipfile.ZipFile, namen: list[str]) -> list[str]:
+    """Die Folien, wie sie im Vortrag aufeinander folgen. Die Dateinamen zaehlen oft anders."""
+    try:
+        bezuege = _bezuege(archiv, "ppt/_rels/presentation.xml.rels")
+        ablauf = fromstring(_eintrag(archiv, "ppt/presentation.xml"), forbid_dtd=True)
+        # ``id`` ohne Namensraum ist eine Nummer. Gemeint ist die Kennung mit "}".
+        folien = [bezuege.get(w, "") for e in ablauf.iter() if _tag(e) == "sldId"
+                  for k, w in e.attrib.items() if k.endswith("}id")]
+    except (KeyError, ParseError, DefusedXmlException):
+        folien = []
+    vorhanden = set(namen)
+    return [f for f in folien if f in vorhanden] or sorted(
+        (n for n in namen if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=_nummer)
+
+
 def _pptx(archiv: zipfile.ZipFile, namen: list[str]) -> Dokument:
-    folien = sorted((n for n in namen if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
-                    key=_nummer)
+    folien = _folien(archiv, namen)
     dok = Dokument("Präsentation", fakten=[("Folien", str(len(folien)))])
     for i, name in enumerate(folien[:MAX_SEITEN], 1):
-        zeilen = _absaetze(fromstring(_eintrag(archiv, name), forbid_dtd=True), "p", "t")
-        dok.abschnitte.append((f"Folie {i}", "\n".join(zeilen)))
+        absaetze = _absaetze(fromstring(_eintrag(archiv, name), forbid_dtd=True))
+        dok.abschnitte.append((f"Folie {i}", "\n".join(zeile for _, _, zeile in absaetze)))
     return dok
 
 
 def _spalte(bezug: str) -> int:
     zahl = 0
-    for buchstabe in re.match(r"[A-Z]*", bezug or "").group():  # type: ignore[union-attr]
+    # Mehr als drei Buchstaben hat keine Spalte ("XFD" ist die letzte).
+    for buchstabe in re.match(r"[A-Z]{0,4}", bezug or "").group():  # type: ignore[union-attr]
         zahl = zahl * 26 + ord(buchstabe) - 64
     return zahl - 1
 
@@ -294,6 +354,18 @@ def _zellformate(archiv: zipfile.ZipFile) -> list[str]:
     return formate
 
 
+def _excelzahl(roh: str) -> str:
+    """"19.989999999999998" -> "19,99". Excel zeigt hoechstens 15 Stellen, und mit Punkt gaelte
+    "0.125" hinterher als 125."""
+    try:
+        zahl = float(roh)
+    except ValueError:
+        return roh
+    if not math.isfinite(zahl) or not (zahl == 0 or 1e-9 <= abs(zahl) < 1e15):
+        return roh.replace(".", ",")
+    return format(Decimal(f"{zahl:.15g}"), "f").replace(".", ",")
+
+
 def _excelwert(roh: str, art: str, ab_1904: bool) -> str:
     """Excel speichert ein Datum als Zahl der Tage seit 1900. Hier wird wieder ein Datum daraus."""
     try:
@@ -326,14 +398,12 @@ def _xlsx(archiv: zipfile.ZipFile) -> Dokument:
     mappe = fromstring(_eintrag(archiv, "xl/workbook.xml"), forbid_dtd=True)
     formate = _zellformate(archiv)
     ab_1904 = any(_tag(e) == "workbookPr" and e.get("date1904") in ("1", "true") for e in mappe)
-    bezuege = {r.get("Id"): str(r.get("Target") or "") for r in
-               fromstring(_eintrag(archiv, "xl/_rels/workbook.xml.rels"), forbid_dtd=True)}
+    bezuege = _bezuege(archiv, "xl/_rels/workbook.xml.rels")
     dok = Dokument("Excel-Tabelle")
     uebrig = MAX_ZEILEN
     for blatt in (b for b in mappe.iter() if _tag(b) == "sheet"):
         kennung = next((v for k, v in blatt.attrib.items() if k.endswith("}id")), "")
-        ziel = bezuege.get(kennung, "").lstrip("/")
-        pfad = ziel if ziel.startswith("xl/") else "xl/" + ziel
+        pfad = bezuege.get(kennung, "")
         if pfad not in archiv.namelist() or "worksheets" not in pfad:
             continue
         zeilen: list[list[str]] = []
@@ -350,10 +420,14 @@ def _xlsx(archiv: zipfile.ZipFile) -> Dokument:
                 roh = "".join(t.text or "" for t in zelle.iter() if _tag(t) in ("v", "t"))
                 if zelle.get("t") == "s" and roh.isdigit() and int(roh) < len(texte):
                     roh = texte[int(roh)]
-                elif zelle.get("t") in (None, "n") and str(zelle.get("s") or "").isdigit():
-                    stil = int(str(zelle.get("s")))
-                    if roh and stil < len(formate) and formate[stil]:
-                        roh = _excelwert(roh, formate[stil], ab_1904)
+                elif zelle.get("t") in (None, "n"):
+                    nummer = str(zelle.get("s") or "")
+                    stil = int(nummer) if re.fullmatch(r"[0-9]{1,6}", nummer) else -1
+                    roh = (_excelwert(roh, formate[stil], ab_1904)
+                           if roh and 0 <= stil < len(formate) and formate[stil]
+                           else _excelzahl(roh))
+                elif zelle.get("t") == "b":
+                    roh = {"1": "WAHR", "0": "FALSCH"}.get(roh, roh)
                 elif zelle.get("t") == "d":  # ein Datum nach ISO 8601, ganz ohne Zahl
                     roh = re.sub(r"^(\d{4})-(\d\d)-(\d\d)(?:T00:00(?::00)?)?", r"\3.\2.\1", roh)
                 werte.append(" ".join(roh.split())[:300])
@@ -376,6 +450,25 @@ def _tabellentext(dok: Dokument) -> None:
         dok.abschnitte.append((name, "\n".join(" | ".join(z) for z in zeilen[:2000])))
 
 
+def _mal(element: Any, name: str) -> int:
+    """Gleiche Nachbarn speichert OpenOffice nur einmal und schreibt dazu, wie oft sie vorkommen."""
+    mal = _angabe(element, name)
+    return int(mal) if re.fullmatch(r"[1-9][0-9]{0,8}", mal) else 1
+
+
+def _ods_zeile(zeile: Any) -> list[str]:
+    """Die Werte einer Tabellenzeile, jeder in seiner Spalte. Leer: Die Zeile ist leer."""
+    werte: list[str] = []
+    for zelle in zeile:
+        # Verdeckt: Hier reicht eine verbundene Zelle hinein. Die Spalte zaehlt trotzdem.
+        if _tag(zelle) in ("table-cell", "covered-table-cell") and len(werte) < 200:
+            text = " ".join(z for _, _, z in _absaetze(zelle, gemischt=True))[:300]
+            werte += [text] * min(_mal(zelle, "number-columns-repeated"), 200 - len(werte))
+    while werte and not werte[-1]:
+        werte.pop()
+    return werte
+
+
 def _odf(ende: str, archiv: zipfile.ZipFile) -> Dokument:
     wurzel = fromstring(_eintrag(archiv, "content.xml"), forbid_dtd=True)
     was = {"ods": "Tabelle (OpenDocument)", "odp": "Präsentation (OpenDocument)"}.get(
@@ -383,12 +476,12 @@ def _odf(ende: str, archiv: zipfile.ZipFile) -> Dokument:
     if ende == "ods":
         dok = Dokument(was)
         for tabelle in (t for t in wurzel.iter() if _tag(t) == "table"):
-            zeilen = []
+            zeilen: list[list[str]] = []
             for zeile in (z for z in tabelle.iter() if _tag(z) == "table-row"):
-                werte = [" ".join("".join(z.itertext()).split())[:300] for z in zeile
-                         if _tag(z) == "table-cell"][:200]
-                if any(werte):
-                    zeilen.append(werte)
+                werte = _ods_zeile(zeile)
+                if werte:
+                    zeilen += [werte] * min(_mal(zeile, "number-rows-repeated"),
+                                            MAX_ZEILEN - len(zeilen))
                 if len(zeilen) >= MAX_ZEILEN:
                     break
             if zeilen:
@@ -397,20 +490,36 @@ def _odf(ende: str, archiv: zipfile.ZipFile) -> Dokument:
         _tabellentext(dok)
         return dok
     abschnitte: list[tuple[str, list[str]]] = [("", [])]
-    for element in wurzel.iter():
-        if _tag(element) in ("h", "p"):
-            zeile = " ".join("".join(element.itertext()).split())
-            if zeile and _tag(element) == "h":
-                abschnitte.append((zeile[:200], []))
-            elif zeile:
-                abschnitte[-1][1].append(zeile)
+    for tag, _, zeile in _absaetze(wurzel, gemischt=True):
+        if tag == "h":
+            abschnitte.append((zeile[:200], []))
+        else:
+            abschnitte[-1][1].append(zeile)
     return Dokument(was, [(k, "\n".join(z)) for k, z in abschnitte if k or z])
+
+
+def _kapitel(archiv: zipfile.ZipFile, namen: list[str]) -> list[str]:
+    """Die Kapitel, wie sie im Buch aufeinander folgen. Im Archiv liegen sie oft anders."""
+    try:
+        behaelter = fromstring(_eintrag(archiv, "META-INF/container.xml"), forbid_dtd=True)
+        paket = next(unquote(_angabe(e, "full-path")) for e in behaelter.iter()
+                     if _tag(e) == "rootfile")
+        buch = fromstring(_eintrag(archiv, paket), forbid_dtd=True)
+        ort = posixpath.dirname(paket)
+        ziele = {e.get("id"): posixpath.normpath(posixpath.join(ort, unquote(_angabe(e, "href"))))
+                 for e in buch.iter() if _tag(e) == "item"}
+        reihe = [ziele.get(e.get("idref"), "") for e in buch.iter() if _tag(e) == "itemref"]
+    except (KeyError, StopIteration, ParseError, DefusedXmlException):
+        reihe = []
+    vorhanden = set(namen)
+    return [n for n in dict.fromkeys(reihe) if n in vorhanden] or [
+        n for n in namen if n.lower().endswith((".xhtml", ".html", ".htm"))]
 
 
 def _epub(archiv: zipfile.ZipFile, namen: list[str]) -> Dokument:
     dok = Dokument("E-Book")
     zeichen = 0
-    for name in [n for n in namen if n.lower().endswith((".xhtml", ".html", ".htm"))][:MAX_SEITEN]:
+    for name in _kapitel(archiv, namen)[:MAX_SEITEN]:
         titel, text = _html_text(_dekodieren(_eintrag(archiv, name)))
         if text.strip():
             dok.abschnitte.append((titel or f"Kapitel {len(dok.abschnitte) + 1}", text))
@@ -427,14 +536,20 @@ def _epub(archiv: zipfile.ZipFile, namen: list[str]) -> Dokument:
 def _dekodieren(daten: bytes) -> str:
     if daten[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return daten.decode("utf-16", "replace")
-    try:
-        return daten.decode("utf-8-sig")
-    except UnicodeDecodeError:
+    text = daten.decode("utf-8-sig", "replace")
+    kaputt = text.count("\ufffd")
+    # Ein paar kaputte Stellen machen aus UTF-8 noch kein altes Windows-Alphabet. Sonst stuende
+    # wegen eines einzigen Bytes ueberall "Ã¼" statt "ü".
+    if kaputt and 2 * kaputt >= len(re.findall(r"[^\x00-\x7f\ufffd]", text)):
         return daten.decode("cp1252", "replace")
+    return text
 
 
 class _Html(HTMLParser):
     _AUS = frozenset({"script", "style", "noscript", "template", "svg", "head", "nav", "footer"})
+    #: Alles andere beendet den Kopf, auch ohne </head> -- das darf in HTML fehlen.
+    _IM_KOPF = frozenset({"head", "title", "meta", "link", "base", "style", "script", "noscript",
+                          "template"})
     _BLOCK = frozenset("p div br li tr h1 h2 h3 h4 h5 h6 section article table ul ol blockquote "
                        "header main dd dt".split())
 
@@ -446,6 +561,8 @@ class _Html(HTMLParser):
         self._im_titel = False
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag not in self._IM_KOPF and "head" in self._aus:
+            del self._aus[self._aus.index("head"):]
         if tag == "title" and not self.titel:
             self._im_titel = True
         if tag in self._AUS:
@@ -476,33 +593,66 @@ def _html_text(quelle: str) -> tuple[str, str]:
     return " ".join(leser.titel.split())[:200], "\n".join(z for z in zeilen if z)
 
 
+#: Zeichen, fuer die RTF ein eigenes Wort hat.
+_RTF_WORT = {"par": "\n", "line": "\n", "row": "\n", "sect": "\n", "page": "\n", "tab": " ",
+             "cell": " ", "emspace": " ", "enspace": " ", "endash": "–", "emdash": "—",
+             "bullet": "•", "lquote": "‘", "rquote": "’", "ldblquote": "“", "rdblquote": "”"}
+_RTF_ZEICHEN = {"{": "{", "}": "}", "\\": "\\", "~": " ", "_": "-"}
+_RTF_STUMM = frozenset({"fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header",
+                        "footer"})
+
+
 def _rtf(daten: bytes) -> str:
     text = daten[:10_000_000].decode("latin-1")
-    text = re.sub(r"\\'([0-9a-fA-F]{2})",
-                  lambda m: bytes([int(m[1], 16)]).decode("cp1252", "replace"), text)
-    text = re.sub(r"\\u(-?\d+)\s?\??", lambda m: chr(int(m[1]) % 65536), text)
-    aus, tiefe, stumm = [], 0, 0
-    for treffer in re.finditer(r"([{}])|\\([a-z]+)(-?\d+)? ?|\\([^a-z])|([^{}\\]+)", text):
-        klammer, wort, _, zeichen, klar = treffer.groups()
-        if klammer == "{":
-            tiefe += 1
-        elif klammer == "}":
-            tiefe -= 1
-            stumm = 0 if tiefe < stumm else stumm
+    aus: list[str] = []
+    tiefe, stumm, seite = 0, 0, "cp1252"
+    # Hinter jedem \u steht ein Ersatz fuer alte Programme ("\u252\'fc"). Wer \u kennt, laesst
+    # ihn weg -- so viele Zeichen, wie \uc sagt. Sonst wird aus "Müller" ein "Müüller".
+    ersatz, weg = [1], 0
+    for treffer in re.finditer(
+            r"([{}])|\\'([0-9a-fA-F]{2})|\\([a-z]+)(-?\d{1,9})? ?|\\([^a-z])|([^{}\\]+)", text):
+        klammer, hexa, wort, wert, zeichen, klar = treffer.groups()
+        if klammer:
+            weg = 0
+            if klammer == "{":
+                tiefe += 1
+                ersatz.append(ersatz[-1])
+            else:
+                tiefe -= 1
+                stumm = 0 if tiefe < stumm else stumm
+                del ersatz[max(1, len(ersatz) - 1):]
         elif stumm:
             continue
-        elif zeichen == "*" or wort in ("fonttbl", "colortbl", "stylesheet", "info", "pict",
-                                        "object", "header", "footer"):
+        elif zeichen == "*" or wort in _RTF_STUMM:
             stumm = tiefe
-        elif wort in ("par", "line", "row", "sect", "page"):
-            aus.append("\n")
-        elif wort in ("tab", "cell"):
-            aus.append(" ")
-        elif zeichen in ("{", "}", "\\"):
-            aus.append(zeichen)
+        elif wort == "uc":
+            ersatz[-1] = max(0, min(int(wert or 1), 10))
+        elif wort == "ansicpg":
+            seite = _alphabet(f"cp{wert}")
+        elif wort == "u":
+            aus.append(chr(int(wert or 0) % 65536))
+            weg = ersatz[-1]
+        elif weg and (hexa or klar):
+            if klar and len(klar) > weg:
+                aus.append(klar[weg:].replace("\r", "").replace("\n", ""))
+            weg = max(0, weg - len(klar or "x"))
+        elif hexa:
+            aus.append(bytes([int(hexa, 16)]).decode(seite, "replace"))
+        elif wort in _RTF_WORT:
+            aus.append(_RTF_WORT[wort])
+        elif zeichen in _RTF_ZEICHEN:
+            aus.append(_RTF_ZEICHEN[zeichen])
         elif klar:
             aus.append(klar.replace("\r", "").replace("\n", ""))
-    return "".join(aus)
+    # Ein Emoji steht als zwei Haelften da. Erst zusammen sind sie ein Zeichen.
+    return "".join(aus).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _alphabet(name: str) -> str:
+    try:
+        return codecs.lookup(name).name
+    except LookupError:
+        return "cp1252"
 
 
 def _email(daten: bytes) -> Dokument:
@@ -516,13 +666,23 @@ def _email(daten: bytes) -> Dokument:
             dok.fakten.append((wie, str(nachricht[kopf])[:300]))
     teil = nachricht.get_body(preferencelist=("plain", "html"))
     if teil is not None:
-        text = str(teil.get_content())
+        try:
+            text = str(teil.get_content())
+        except LookupError:  # ein Zeichensatz, den Python nicht kennt
+            roh = teil.get_payload(decode=True)
+            text = _dekodieren(roh if isinstance(roh, bytes) else b"")
         dok.abschnitte.append(("", _html_text(text)[1] if teil.get_content_subtype() == "html"
                                else fliessen(text)))
     anhaenge = [str(a.get_filename() or "ohne Namen") for a in nachricht.iter_attachments()]
     if anhaenge:
         dok.fakten.append(("Anhänge", ", ".join(anhaenge[:20])))
     return dok
+
+
+#: Fett, kursiv, Code -- und Links, von denen nur der Text bleibt. Mit festen Laengen: Sonst braucht
+#: eine Zeile aus lauter "[" minutenlang.
+_MD_ZEICHEN = re.compile(r"[*_`]{1,3}|!?\[([^\[\]]{0,1000})\]\((?:[^()]{0,1000}|"
+                         r"[^()]{0,1000}\([^()]{0,300}\)[^()]{0,300})\)")
 
 
 def _textdatei(ende: str, daten: bytes) -> Dokument:
@@ -574,7 +734,7 @@ def _textdatei(ende: str, daten: bytes) -> Dokument:
                 abschnitte.append((kopf.group(1).strip("# ")[:200], []))
             else:
                 abschnitte[-1][1].append(
-                    re.sub(r"[*_`]{1,3}|!?\[([^\]]*)\]\([^)]*\)", r"\1", zeile))
+                    _MD_ZEICHEN.sub(r"\1", zeile))
         return Dokument("Textdatei (Markdown)", [(k, fliessen("\n".join(z)))
                                                  for k, z in abschnitte if k or any(z)])
     was = "Textdatei" if ende in ("txt", "log", "") else f"Textdatei (.{ende})"
@@ -604,12 +764,29 @@ def _masse(typ: str, d: bytes) -> tuple[int, int]:
         zahl = klein(21, 4)
         return (zahl & 0x3FFF) + 1, (zahl >> 14 & 0x3FFF) + 1
     if typ == "jpg":
-        i = 2
+        i, quer = 2, False
         while i + 9 < len(d) and d[i] == 0xFF:
             if d[i + 1] in range(0xC0, 0xD0) and d[i + 1] not in (0xC4, 0xC8, 0xCC):
-                return gross(i + 7), gross(i + 5)
+                masse = gross(i + 7), gross(i + 5)
+                return masse[::-1] if quer else masse
+            if d[i + 1] == 0xE1 and d[i + 4:i + 10] == b"Exif\0\0":
+                quer = _gedreht(d[i + 10:i + 2 + gross(i + 2)])
             i += 2 + gross(i + 2)
     return 0, 0
+
+
+def _gedreht(exif: bytes) -> bool:
+    """Handys speichern Fotos immer quer und schreiben dazu, wie man sie halten muss (Angabe 274).
+    5 bis 8 heisst: um 90 Grad drehen -- aus quer wird hochkant."""
+    reihe: Literal["little", "big"] = "little" if exif[:2] == b"II" else "big"
+
+    def lies(a: int, n: int = 2) -> int:
+        return int.from_bytes(exif[a:a + n], reihe)
+    tafel = lies(4, 4)
+    for stelle in range(tafel + 2, tafel + 2 + 12 * min(lies(tafel), 200), 12):
+        if lies(stelle) == 274:
+            return 5 <= lies(stelle + 8) <= 8
+    return False
 
 
 def _bild(typ: str, daten: bytes) -> Dokument:

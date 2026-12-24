@@ -1156,3 +1156,31 @@ def test_wrong_password_and_no_outside_requests(browser: Any, adresse: str) -> N
     g.passt()
     assert fremd == [] and g.fehler == []
     g.kontext.close()
+
+
+def test_after_signing_out_nothing_of_the_last_person_stays(geraete: tuple[Seite, Seite]) -> None:
+    """Zwei Menschen, ein Tablet: Die Liste der Uploads zeigte dem naechsten Konto noch die Namen
+    der Dateien des vorigen, und im Suchfeld stand dessen Suche."""
+    tablet, _ = geraete
+    tablet.hoch(("geheimer-brief.txt", "text/plain", b"Hallo"))
+    tablet.fertig("geheimer-brief.txt")
+    tablet.s.locator("#suche").fill("geheim")
+    tablet.s.locator("#zu-einstellungen").click()
+    tablet.s.get_by_role("button", name="Abmelden", exact=True).click()
+    tablet.anmelden(neu=True, name="Kim")
+    assert "geheim" not in tablet.s.locator("body").inner_text()
+    assert tablet.s.locator("#laeuft").is_hidden()
+    assert tablet.s.locator("#suche").input_value() == ""
+
+
+def test_a_lost_connection_during_the_check_never_cancels_the_upload(
+        geraete: tuple[Seite, Seite]) -> None:
+    """Der Server prueft vielleicht noch. Ein Abbruch naehme der fertigen Datei ihre Teile weg."""
+    _, handy = geraete
+    abbrueche: list[str] = []
+    handy.s.on("request", lambda r: abbrueche.append(r.url) if "abbruch" in r.url else None)
+    handy.s.route("**/api/hochladen/fertig", lambda r: r.abort())
+    handy.hoch(("brief.txt", "text/plain", b"Hallo"))
+    handy.s.locator("#laeuft li.schlecht", has_text="Keine Verbindung").wait_for()
+    handy.s.wait_for_timeout(300)
+    assert abbrueche == []

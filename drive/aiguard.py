@@ -12,17 +12,22 @@ zusammen nicht immer. Das sagt auch die Oberflaeche.
 
 from __future__ import annotations
 
+import bz2
+import contextlib
 import gzip
+import html
 import io
+import lzma
 import re
 import tarfile
+import time
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
 from drive import clamav
-from drive.arten import endung, erkannt
+from drive.arten import BILDER, endung, erkannt
 
 SAUBER, VORSICHT, GEFAHR = "sauber", "vorsicht", "gefahr"
 _RANG = {SAUBER: 0, VORSICHT: 1, GEFAHR: 2}
@@ -33,12 +38,26 @@ MAX_EINTRAG = 60 * 1024 * 1024
 #: So viel darf ein Archiv insgesamt entpackt ergeben, bevor es als Bombe gilt.
 MAX_ENTPACKT = 400 * 1024 * 1024
 
+#: Echte Skripte sind winzig. Von riesigen liest Ai-guard nur Anfang und Ende -- "sauber" sind sie
+#: ohnehin nie.
+MAX_SKRIPT = 8 * 1024 * 1024
+#: Laenger als so viele Sekunden prueft Ai-guard keine Datei. Sonst haelt eine kleine Datei, die
+#: genau dafuer gebaut ist, Drive fuer alle an.
+GEDULD = 60.0
+
 EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 
 _PROGRAMM = frozenset("exe scr com pif msi msp cpl dll sys apk xapk dmg pkg deb rpm appimage jar "
                       "app gadget msix appx iso img vhd vhdx".split())
 _SKRIPT = frozenset("js jse vbs vbe wsf wsh hta ps1 psm1 bat cmd sh bash command scpt reg inf "
                     "sct url lnk settingcontent-ms py pl rb php".split())
+#: Seiten: Der Browser fuehrt darin Skripte aus.
+_SEITE = frozenset("html htm xhtml xht shtml svg mht mhtml".split())
+#: Dahinter steckt immer ein ZIP-Archiv.
+_ZIP = frozenset("zip docx docm dotx dotm xlsx xlsm xltx xltm pptx pptm potx ppsx odt ods odp epub "
+                 "jar apk".split())
+#: Da kann Ai-guard nicht hineinsehen.
+_ZU = {"rar": "RAR", "7z": "7Z", "zst": "Zstandard", "cab": "CAB", "ace": "ACE"}
 _HARMLOS = frozenset("jpg jpeg png gif webp bmp pdf doc docx xls xlsx ppt pptx txt mp3 mp4 mov "
                      "rtf odt zip heic avi wav".split())
 
@@ -101,9 +120,14 @@ class _Budget:
 
     eintraege: int = MAX_EINTRAEGE
     bytes: int = MAX_ENTPACKT
+    ende: float = field(default_factory=lambda: time.monotonic() + GEDULD)
 
 
 class _Bombe(Exception):
+    pass
+
+
+class _ZuLang(Exception):
     pass
 
 
@@ -112,12 +136,20 @@ def name_verdacht(name: str) -> bool:
     return bool(_RICHTUNG.search(name))
 
 
+def nie_so_geprueft(ende: str) -> bool:
+    """Was hinter so einer Endung steht, muss Ai-guard erst als Programm, Skript oder Seite pruefen.
+    Einfach umbenennen geht darum nicht."""
+    return ende in _PROGRAMM | _SKRIPT | _SEITE
+
+
 def pruefen(name: str, daten: bytes, *, roher_name_verdaechtig: bool = False) -> Fund:
     fund = Fund()
     if roher_name_verdaechtig:
         fund.dazu(GEFAHR, "Der Name enthält unsichtbare Zeichen, die die echte Endung verstecken.")
     try:
         _datei(name, daten, fund, 0, _Budget())
+    except _ZuLang:
+        fund.dazu(VORSICHT, "Die Datei ist so aufgebaut, dass Ai-guard sie nicht ganz prüfen kann.")
     except _Bombe:
         if MAX_ENTPACKT > 100 * len(daten):
             fund.dazu(GEFAHR, "Das Archiv bläht sich beim Entpacken riesig auf (ZIP-Bombe).")
@@ -131,7 +163,10 @@ def mit_clamav(fund: Fund, kennung: str, datei: dict[str, Any], daten: bytes) ->
     if not clamav.an() or fund.stufe == GEFAHR:
         return
     fund.clamav, virus, fund.signaturen = clamav.pruefen(kennung, datei, daten)
-    if fund.clamav == "fund" and virus.startswith("Heuristics."):
+    if fund.clamav == "fund" and virus.startswith("Heuristics.Limits."):
+        fund.dazu(VORSICHT, "ClamAV konnte sie nicht ganz prüfen. Sie ist zu groß oder zu sehr "
+                            "verschachtelt.")
+    elif fund.clamav == "fund" and virus.startswith("Heuristics."):
         # Eine Vermutung, kein bekannter Virus -- trifft zum Beispiel auch echte Werbe-Mails.
         fund.dazu(VORSICHT, f"ClamAV findet sie verdächtig („{virus}“).")
     elif fund.clamav == "fund":
@@ -139,6 +174,8 @@ def mit_clamav(fund: Fund, kennung: str, datei: dict[str, Any], daten: bytes) ->
 
 
 def _datei(name: str, daten: bytes, fund: Fund, tiefe: int, budget: _Budget) -> None:
+    if time.monotonic() > budget.ende:
+        raise _ZuLang
     ende, typ = endung(name), erkannt(daten)
     wo = f" („{name.rsplit('/', 1)[-1][:60]}“ im Archiv)" if tiefe else ""
     if EICAR in daten[:200]:
@@ -157,17 +194,19 @@ def _datei(name: str, daten: bytes, fund: Fund, tiefe: int, budget: _Budget) -> 
     elif typ == "onenote":
         if re.search(rb"<script|wscript|powershell|cmd\.exe|<hta:", daten, re.IGNORECASE):
             fund.dazu(GEFAHR, f"In der OneNote-Datei steckt ein verstecktes Skript{wo}.")
-    elif typ == "zip":
+    elif typ in ("gz", "bz2", "xz", "tar") or ende == "tar":
+        _tar(name, typ, daten, fund, tiefe, budget, wo)
+    elif typ in _ZU:
+        fund.dazu(VORSICHT, f"In {_ZU[typ]}-Archive kann Ai-guard nicht hineinsehen{wo}.")
+    # Das andere Geraet richtet sich nach der Endung, nicht nach den ersten Bytes: Windows startet
+    # "rechnung.js" auch dann, wenn sie wie ein GIF beginnt, und ein ZIP geht auch auf, wenn vorne
+    # noch etwas anderes steht.
+    if typ == "zip" or ((ende in _ZIP or not typ) and zipfile.is_zipfile(io.BytesIO(daten))):
         _zip(daten, fund, tiefe, budget, wo)
-    elif typ == "gz" or ende == "tar":
-        _tar(name, daten, fund, tiefe, budget, wo)
-    elif typ in ("rar", "7z"):
-        fund.dazu(VORSICHT, f"In {typ.upper()}-Archive kann Ai-guard nicht hineinsehen{wo}.")
-    elif not typ and ende in _SKRIPT:
+    if ende in _SKRIPT and ende != "lnk" and typ not in ("windows", "linux", "mac", "lnk"):
         _skript(daten, fund, wo)
-    elif not typ and (ende in ("html", "htm", "xhtml", "svg", "mht")
-                      or re.match(rb"\s*(?:<!doctype html|<html|<svg)", daten[:300],
-                                  re.IGNORECASE)):
+    elif ende in _SEITE or (not typ and re.match(rb"\s*(?:<!doctype html|<html|<svg)",
+                                                 daten[:300], re.IGNORECASE)):
         _html(ende, daten, fund, wo)
 
 
@@ -183,8 +222,8 @@ def _name(name: str, ende: str, typ: str, fund: Fund, wo: str) -> None:
     elif ende in _PROGRAMM:
         fund.dazu(VORSICHT, f"Das ist ein Programm (.{ende}). Öffne es nur, wenn du weißt, "
                             f"woher es kommt{wo}.")
-    passt = {"jpg": "jpg", "jpeg": "jpg", "png": "png", "gif": "gif", "pdf": "pdf"}
-    if ende in passt and typ not in (passt[ende], "windows", "linux", "mac", "lnk"):
+    passt = {**dict.fromkeys(("jpg", "jpeg", "png", "gif"), BILDER), "pdf": {"pdf"}}
+    if ende in passt and typ not in {*passt[ende], "windows", "linux", "mac", "lnk"}:
         fund.dazu(VORSICHT, f"Der Inhalt passt nicht zur Endung „.{ende}“{wo}.")
 
 
@@ -205,6 +244,8 @@ def _verknuepfung(daten: bytes, fund: Fund, wo: str) -> None:
 
 
 def _skript(daten: bytes, fund: Fund, wo: str) -> None:
+    if len(daten) > 2 * MAX_SKRIPT:
+        daten = daten[:MAX_SKRIPT] + b"\n" + daten[-MAX_SKRIPT:]
     flach = daten.replace(b"\x00", b"")
     for muster, text in _ANGRIFF:
         if muster.search(flach):
@@ -227,23 +268,49 @@ def _html(ende: str, daten: bytes, fund: Fund, wo: str) -> None:
         fund.dazu(VORSICHT, f"Die Seite fragt nach einem Passwort. Das kann Betrug sein{wo}.")
 
 
+def _entfalten(gepackt: memoryview, grenze: int) -> bytes:
+    """Entpackt, so weit es geht. PDF-Programme lesen auch Stroeme mit falscher Pruefsumme oder
+    kaputtem Ende. Darum zaehlt auch hier, was bis dahin herauskam.
+
+    In kleinen Schritten: zlib kopiert bei jedem Aufruf den ganzen Rest.
+    """
+    auspacker, aus = zlib.decompressobj(-15), bytearray()
+    for stelle in range(0, len(gepackt), 4096):
+        davor = auspacker.copy()
+        try:
+            aus += auspacker.decompress(gepackt[stelle:stelle + 4096], grenze - len(aus))
+        except zlib.error:
+            with contextlib.suppress(zlib.error):  # noch einmal, Byte fuer Byte bis zum Fehler
+                for i in range(stelle, min(stelle + 4096, len(gepackt))):
+                    aus += davor.decompress(gepackt[i:i + 1])
+            break
+        if auspacker.eof or len(aus) >= grenze:
+            break
+    return bytes(aus)
+
+
 def _pdf(daten: bytes, fund: Fund, wo: str) -> None:
     """Sucht in den Objekten -- auch in gepackten und in Namen wie ``/J#61vaScript``."""
     stuecke = [daten]
     offen = 60 * 1024 * 1024
+    ansicht = memoryview(daten)
     for treffer in re.finditer(rb"/ObjStm\b", daten):
+        if offen <= 0:
+            fund.dazu(VORSICHT, "Die PDF ist so aufgebaut, dass Ai-guard sie nicht ganz prüfen "
+                                f"kann{wo}.")
+            break
         start = daten.find(b"stream", treffer.end(), treffer.end() + 600)
-        if start < 0 or offen <= 0:
+        if start < 0:
             continue
         start += 6
         while daten[start:start + 1] in (b"\r", b"\n"):
             start += 1
-        try:
-            mehr = zlib.decompressobj().decompress(daten[start:start + 8_000_000],
-                                                   min(offen, 20 * 1024 * 1024))
-        except zlib.error:
+        kopf = daten[start:start + 2]
+        if len(kopf) < 2 or kopf[0] & 15 != 8 or int.from_bytes(kopf, "big") % 31:
+            offen -= 300
             continue
-        offen -= len(mehr)
+        mehr = _entfalten(ansicht[start + 2:start + 8_000_000], min(offen, 20 * 1024 * 1024))
+        offen -= len(mehr) + 5000  # Auch ein Fehlversuch kostet Zeit.
         stuecke.append(mehr)
 
     def hat(name: bytes) -> bool:
@@ -300,7 +367,7 @@ def _vba_entpacken(daten: bytes, start: int) -> bytes:
 
 
 def _makros(daten: bytes, fund: Fund, wo: str) -> None:
-    code = b""
+    code = bytearray()  # bytes wuerde bei jedem Stueck alles bisherige kopieren
     stelle = daten.find(b"\x00Attribut")
     while stelle >= 0 and len(code) < 8_000_000:
         if stelle >= 3 and daten[stelle - 3] == 1:
@@ -371,7 +438,7 @@ def _zip(daten: bytes, fund: Fund, tiefe: int, budget: _Budget, wo: str) -> None
             fund.dazu(VORSICHT, f"Ein Teil des Archivs lässt sich nicht lesen{wo}.")
             continue
         if inhalt is None:
-            fund.dazu(VORSICHT, f"Eine Datei im Archiv ist zu groß zum Prüfen{wo}.")
+            _zu_gross(info.filename, fund, wo)
             continue
         if office:
             _office(info.filename, inhalt, fund, wo)
@@ -382,20 +449,40 @@ def _zip(daten: bytes, fund: Fund, tiefe: int, budget: _Budget, wo: str) -> None
             _datei(info.filename, inhalt, fund, tiefe + 1, budget)
 
 
+def _zu_gross(name: str, fund: Fund, wo: str) -> None:
+    """Den Inhalt liest hier niemand. Der Name verraet eine Tarnung trotzdem."""
+    im_archiv = f" („{name.rsplit('/', 1)[-1][:60]}“ im Archiv)"
+    if endung(name) in _PROGRAMM | _SKRIPT:
+        _name(name, endung(name), "", fund, im_archiv)
+    fund.dazu(VORSICHT, f"Eine Datei im Archiv ist zu groß zum Prüfen{wo}.")
+
+
+#: Diese Bezuege laedt Word beim Oeffnen von selbst.
+_VON_SELBST = re.compile(r"/(?:attachedTemplate|oleObject|frame)\s*[\"']")
+
+
 def _office(name: str, inhalt: bytes, fund: Fund, wo: str) -> None:
     if name.lower().endswith(".bin") and b"\x00Attribut" in inhalt:
         _makros(inhalt, fund, wo)
     if name.endswith(".rels"):
-        for bezug in re.findall(rb"<Relationship\b[^>]{0,2000}>", inhalt):
-            if (b'"External"' in bezug and re.search(rb"/(?:attachedTemplate|oleObject|frame)\"",
-                                                     bezug)):
+        # XML erlaubt 'so' und "so", &#69;xternal, einen Namensraum davor und auch UTF-16.
+        text = inhalt.decode("utf-16" if inhalt[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8",
+                             "replace")
+        for roh in re.findall(r"<(?:\w{1,20}:)?Relationship\b[^>]{0,2000}>", text):
+            bezug = html.unescape(roh)
+            if re.search(r"[\"']\s*External\s*[\"']", bezug) and _VON_SELBST.search(bezug):
                 fund.dazu(GEFAHR, f"Das Dokument lädt beim Öffnen heimlich etwas aus dem "
                                   f"Netz{wo}.")
     if name.startswith("word/") and re.search(rb"DDEAUTO", inhalt):
         fund.dazu(GEFAHR, f"Das Dokument startet beim Öffnen ein anderes Programm{wo}.")
 
 
-def _tar(name: str, daten: bytes, fund: Fund, tiefe: int, budget: _Budget, wo: str) -> None:
+#: Nur gepackt, ohne tar darin: ein einzelner Inhalt.
+_GEPACKT: dict[str, Any] = {"gz": gzip.open, "bz2": bz2.open, "xz": lzma.open}
+
+
+def _tar(name: str, typ: str, daten: bytes, fund: Fund, tiefe: int, budget: _Budget,
+         wo: str) -> None:
     if tiefe + 1 > MAX_TIEFE:
         fund.dazu(VORSICHT, f"Das Archiv ist sehr tief verschachtelt{wo}.")
         return
@@ -417,16 +504,18 @@ def _tar(name: str, daten: bytes, fund: Fund, tiefe: int, budget: _Budget, wo: s
                 quelle = archiv.extractfile(eintrag) if eintrag.isfile() else None
                 if quelle and eintrag.size <= MAX_EINTRAG:
                     _datei(eintrag.name, quelle.read(), fund, tiefe + 1, budget)
-    except (tarfile.TarError, OSError, EOFError, zlib.error, ValueError):
+                elif quelle:
+                    _zu_gross(eintrag.name, fund, wo)
+    except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
         if not leer:
             fund.dazu(VORSICHT, f"Ein Teil des Archivs lässt sich nicht lesen{wo}.")
-    if not leer or daten[:2] != b"\x1f\x8b":
+    if not leer or typ not in _GEPACKT:
         return
-    try:  # nur gepackt, kein tar darin
-        with gzip.open(io.BytesIO(daten)) as quelle_gz:
+    try:
+        with _GEPACKT[typ](io.BytesIO(daten)) as gepackt:
             grenze = min(MAX_EINTRAG, budget.bytes)
-            inhalt = quelle_gz.read(grenze + 1)
-    except (OSError, EOFError, zlib.error):
+            inhalt = gepackt.read(grenze + 1)
+    except (OSError, EOFError, zlib.error, lzma.LZMAError):
         fund.dazu(VORSICHT, f"Das Archiv ist beschädigt. Ai-guard kann nicht hineinsehen{wo}.")
         return
     if len(inhalt) > 300 * len(daten) and len(inhalt) > 20_000_000:
@@ -435,4 +524,5 @@ def _tar(name: str, daten: bytes, fund: Fund, tiefe: int, budget: _Budget, wo: s
         fund.dazu(VORSICHT, f"Das Archiv ist entpackt zu groß, um alles zu prüfen{wo}.")
         return
     budget.bytes -= len(inhalt)
-    _datei(re.sub(r"\.t?gz$", "", name, flags=re.IGNORECASE), inhalt, fund, tiefe + 1, budget)
+    _datei(re.sub(r"\.(?:t?gz|t?bz2?|t?xz)$", "", name, flags=re.IGNORECASE), inhalt, fund,
+           tiefe + 1, budget)
